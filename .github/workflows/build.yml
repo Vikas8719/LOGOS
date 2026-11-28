@@ -566,7 +566,8 @@ jobs:
           done
           wait   # wait for all three before starting checkpoint
 
-          # Phase B: fuzz_checkpoint alone — avoids OOM-kill from combined startup RSS
+          # Phase B: fuzz_checkpoint alone — avoids OOM-kill from combined startup RSS.      
+          sleep 60
           run_fuzzer fuzz_checkpoint
           wait
 
