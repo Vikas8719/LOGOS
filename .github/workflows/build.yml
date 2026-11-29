@@ -816,6 +816,7 @@ jobs:
           FAILED=0
           for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
             echo "::group::mull-runner $T"
+            mkdir -p "qa/mull/$T"
             "$MULL_RUNNER" "build-mull/$T" \
               --workers="$(nproc)" \
               --timeout=120000 \
@@ -826,32 +827,98 @@ jobs:
               2>&1 | tee "qa/mull/$T.log" || FAILED=1
             echo "::endgroup::"
           done
+
+          # Aggregate summary across all binaries -> qa/mull/summary.txt
+          {
+            echo "=== MULL MUTATION SCORE SUMMARY (scope: ${{ steps.scope.outputs.mode }}) ==="
+            echo ""
+            TOTAL_TOTAL=0; TOTAL_KILLED=0; TOTAL_SURVIVED=0
+            for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
+              LOG="qa/mull/$T.log"
+              if [ ! -f "$LOG" ]; then
+                echo "[$T] log missing"
+                continue
+              fi
+              SCORE=$(grep -oE 'Mutation score: [0-9]+(\.[0-9]+)?%' "$LOG" | tail -1 || true)
+              TOTAL=$(grep -oE 'Total mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo 0)
+              KILLED=$(grep -oE 'Killed mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo 0)
+              SURVIVED=$(grep -oE 'Survived mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo 0)
+              echo "[$T]  ${SCORE:-score n/a}  |  total=$TOTAL  killed=$KILLED  survived=$SURVIVED"
+              TOTAL_TOTAL=$((TOTAL_TOTAL + TOTAL))
+              TOTAL_KILLED=$((TOTAL_KILLED + KILLED))
+              TOTAL_SURVIVED=$((TOTAL_SURVIVED + SURVIVED))
+            done
+            echo ""
+            echo "[AGGREGATE]  total=$TOTAL_TOTAL  killed=$TOTAL_KILLED  survived=$TOTAL_SURVIVED"
+            if [ "$TOTAL_TOTAL" -gt 0 ]; then
+              AGG_SCORE=$(awk "BEGIN{printf \"%.1f\", $TOTAL_KILLED * 100 / $TOTAL_TOTAL}")
+              echo "[AGGREGATE]  mutation score = ${AGG_SCORE}%"
+            fi
+          } | tee qa/mull/summary.txt
+
           exit $FAILED
 
-      - name: Job summary (score lines from mull-runner output)
+      - name: Job summary (score + killed + survived per binary)
         if: always()
         run: |
           {
-            echo "### Mull mutation testing (real mull-runner, no gate) - scope: ${{ steps.scope.outputs.mode }}"
+            echo "### Mull mutation testing — scope: ${{ steps.scope.outputs.mode }}"
             if [ "${{ steps.scope.outputs.mode }}" = "incremental" ]; then
-              echo "mutated only the files changed since the last green Mull run:"
-              sed 's/^/- /' qa/mull/changed_src.txt
+              echo "Mutated only the files changed since the last green Mull run:"
+              sed 's/^/- /' qa/mull/changed_src.txt 2>/dev/null || true
+              echo ""
             fi
             if [ "${{ steps.scope.outputs.mode }}" = "none" ]; then
-              echo "no first-party code or test changed since the last green Mull run -> nothing to mutate"
+              echo "No first-party code or test changed since the last green Mull run → nothing to mutate."
             fi
-            for f in qa/mull/*.log; do
-              echo "**$(basename "$f" .log)**"
-              grep -E "Mutation score|Total mutants|Killed mutants|Survived mutants|Surviving" "$f" | sed 's/^/- /' || true
-            done
+
+            if [ "${{ steps.scope.outputs.mode }}" != "none" ]; then
+              echo ""
+              echo "| Binary | Score | Total | Killed | Survived |"
+              echo "|--------|-------|-------|--------|----------|"
+              for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
+                LOG="qa/mull/$T.log"
+                if [ ! -f "$LOG" ]; then
+                  echo "| $T | — | — | — | — |"
+                  continue
+                fi
+                SCORE=$(grep -oE 'Mutation score: [0-9]+(\.[0-9]+)?%' "$LOG" | tail -1 | grep -oE '[0-9]+(\.[0-9]+)?%' || echo "n/a")
+                TOTAL=$(grep -oE 'Total mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo "—")
+                KILLED=$(grep -oE 'Killed mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo "—")
+                SURVIVED=$(grep -oE 'Survived mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo "—")
+                echo "| $T | $SCORE | $TOTAL | $KILLED | $SURVIVED |"
+              done
+              echo ""
+
+              # Survived mutants list (IDE reporter lines starting with file:line:)
+              echo "<details><summary>Survived mutants (IDE reporter output)</summary>"
+              echo ""
+              echo '```'
+              for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
+                LOG="qa/mull/$T.log"
+                [ -f "$LOG" ] || continue
+                SURV=$(grep -E '^[^|].*:[0-9]+:[0-9]+:.*survived' "$LOG" 2>/dev/null || true)
+                if [ -n "$SURV" ]; then
+                  echo "--- $T ---"
+                  echo "$SURV"
+                fi
+              done
+              echo '```'
+              echo ""
+              echo "</details>"
+
+              echo ""
+              echo "Full logs and Elements JSON: artifact **qa-mull** → per-binary folders."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Mull artifacts (Elements JSON + SQLite + full logs per test binary)
+      - name: Upload Mull artifacts (Elements JSON + SQLite + full logs + summary)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: qa-mull
-          path: qa/mull/
+          path: |
+            qa/mull/
           if-no-files-found: warn
           retention-days: 30
 
