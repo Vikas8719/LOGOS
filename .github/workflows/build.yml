@@ -737,18 +737,27 @@ jobs:
           mkdir -p qa/mull
           cp mull.yml qa/mull/mull.full.yml
           MODE=full
-          BASE=$(cat .ci-mull/last_sha 2>/dev/null || true)
-          if [ -n "$BASE" ] && git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            git diff --name-only "$BASE" HEAD > qa/mull/changed_files.txt
-            if grep -qE '^(tests/|mull\.yml|CMakeLists\.txt)' qa/mull/changed_files.txt; then
-              echo "tests / mull config / CMake changed -> the whole suite is re-judged: FULL mutation run"
-            else
-              grep -E '^(include/|src/)' qa/mull/changed_files.txt > qa/mull/changed_src.txt || true
-              if [ -s qa/mull/changed_src.txt ]; then MODE=incremental; else MODE=none; fi
+
+          # force=true or force_phase2=true or schedule -> always full run, skip incremental logic
+          if [ "${{ github.event_name }}" = "schedule" ] || \
+             [ "${{ github.event.inputs.force }}" = "true" ] || \
+             [ "${{ github.event.inputs.force_phase2 }}" = "true" ]; then
+            echo "Forced full Mull run (schedule/force flag) — skipping incremental check"
+          else
+            BASE=$(cat .ci-mull/last_sha 2>/dev/null || true)
+            if [ -n "$BASE" ] && git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+              git diff --name-only "$BASE" HEAD > qa/mull/changed_files.txt
+              if grep -qE '^(tests/|mull\.yml|CMakeLists\.txt)' qa/mull/changed_files.txt; then
+                echo "tests / mull config / CMake changed -> the whole suite is re-judged: FULL mutation run"
+              else
+                grep -E '^(include/|src/)' qa/mull/changed_files.txt > qa/mull/changed_src.txt || true
+                if [ -s qa/mull/changed_src.txt ]; then MODE=incremental; else MODE=none; fi
+              fi
             fi
           fi
+
           echo "mode=$MODE" >> "$GITHUB_OUTPUT"
-          echo "Mull scope: $MODE (base=${BASE:-none})"
+          echo "Mull scope: $MODE (event=${{ github.event_name }})"
           if [ "$MODE" = "incremental" ]; then
             {
               echo "mutators:"
@@ -817,44 +826,57 @@ jobs:
           for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
             echo "::group::mull-runner $T"
             mkdir -p "qa/mull/$T"
+            # Note: --ide-reporter-show-killed removed — mull-runner always prints all IDE lines regardless.
+            # --reporters=Elements produces per-binary JSON (elements.json) that is the reliable stats source.
             "$MULL_RUNNER" "build-mull/$T" \
               --workers="$(nproc)" \
               --timeout=120000 \
               --reporters=IDE --reporters=Elements --reporters=SQLite \
               --report-dir="qa/mull/$T" --report-name="$T" \
-              --ide-reporter-show-killed \
               --allow-surviving \
               2>&1 | tee "qa/mull/$T.log" || FAILED=1
             echo "::endgroup::"
           done
 
-          # Aggregate summary across all binaries -> qa/mull/summary.txt
-          {
-            echo "=== MULL MUTATION SCORE SUMMARY (scope: ${{ steps.scope.outputs.mode }}) ==="
-            echo ""
-            TOTAL_TOTAL=0; TOTAL_KILLED=0; TOTAL_SURVIVED=0
-            for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
-              LOG="qa/mull/$T.log"
-              if [ ! -f "$LOG" ]; then
-                echo "[$T] log missing"
-                continue
-              fi
-              SCORE=$(grep -oE 'Mutation score: [0-9]+(\.[0-9]+)?%' "$LOG" | tail -1 || true)
-              TOTAL=$(grep -oE 'Total mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo 0)
-              KILLED=$(grep -oE 'Killed mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo 0)
-              SURVIVED=$(grep -oE 'Survived mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo 0)
-              echo "[$T]  ${SCORE:-score n/a}  |  total=$TOTAL  killed=$KILLED  survived=$SURVIVED"
-              TOTAL_TOTAL=$((TOTAL_TOTAL + TOTAL))
-              TOTAL_KILLED=$((TOTAL_KILLED + KILLED))
-              TOTAL_SURVIVED=$((TOTAL_SURVIVED + SURVIVED))
-            done
-            echo ""
-            echo "[AGGREGATE]  total=$TOTAL_TOTAL  killed=$TOTAL_KILLED  survived=$TOTAL_SURVIVED"
-            if [ "$TOTAL_TOTAL" -gt 0 ]; then
-              AGG_SCORE=$(awk "BEGIN{printf \"%.1f\", $TOTAL_KILLED * 100 / $TOTAL_TOTAL}")
-              echo "[AGGREGATE]  mutation score = ${AGG_SCORE}%"
-            fi
-          } | tee qa/mull/summary.txt
+          # Parse stats from Elements JSON (reliable) rather than grepping free-form log text.
+          # Elements JSON schema: {"mutants": [{"status": "Killed"|"Survived"|"NotCovered", ...}, ...]}
+          python3 - <<'PYEOF'
+          import json, os, sys
+
+          TARGETS = ["test_checkpoint","test_tokenizer","test_physics_cpu",
+                     "test_integration","test_fuzz","test_rapidcheck"]
+          total_total = total_killed = total_survived = 0
+          lines = ["=== MULL MUTATION SCORE SUMMARY (scope: incremental/full) ===", ""]
+
+          for T in TARGETS:
+              # mull-runner names the file <report-name>.json inside --report-dir
+              json_path = f"qa/mull/{T}/{T}.json"
+              if not os.path.exists(json_path):
+                  lines.append(f"[{T}]  elements JSON missing ({json_path})")
+                  continue
+              with open(json_path) as f:
+                  data = json.load(f)
+              mutants = data.get("mutants", [])
+              total    = len(mutants)
+              killed   = sum(1 for m in mutants if m.get("status") == "Killed")
+              survived = sum(1 for m in mutants if m.get("status") == "Survived")
+              score    = f"{killed*100/total:.1f}%" if total > 0 else "n/a"
+              lines.append(f"[{T}]  score={score}  total={total}  killed={killed}  survived={survived}")
+              total_total   += total
+              total_killed  += killed
+              total_survived += survived
+
+          lines.append("")
+          lines.append(f"[AGGREGATE]  total={total_total}  killed={total_killed}  survived={total_survived}")
+          if total_total > 0:
+              agg = f"{total_killed*100/total_total:.1f}%"
+              lines.append(f"[AGGREGATE]  mutation score = {agg}")
+
+          text = "\n".join(lines)
+          print(text)
+          with open("qa/mull/summary.txt", "w") as f:
+              f.write(text + "\n")
+          PYEOF
 
           exit $FAILED
 
@@ -871,46 +893,76 @@ jobs:
             if [ "${{ steps.scope.outputs.mode }}" = "none" ]; then
               echo "No first-party code or test changed since the last green Mull run → nothing to mutate."
             fi
-
-            if [ "${{ steps.scope.outputs.mode }}" != "none" ]; then
-              echo ""
-              echo "| Binary | Score | Total | Killed | Survived |"
-              echo "|--------|-------|-------|--------|----------|"
-              for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
-                LOG="qa/mull/$T.log"
-                if [ ! -f "$LOG" ]; then
-                  echo "| $T | — | — | — | — |"
-                  continue
-                fi
-                SCORE=$(grep -oE 'Mutation score: [0-9]+(\.[0-9]+)?%' "$LOG" | tail -1 | grep -oE '[0-9]+(\.[0-9]+)?%' || echo "n/a")
-                TOTAL=$(grep -oE 'Total mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo "—")
-                KILLED=$(grep -oE 'Killed mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo "—")
-                SURVIVED=$(grep -oE 'Survived mutants: [0-9]+' "$LOG" | grep -oE '[0-9]+$' | tail -1 || echo "—")
-                echo "| $T | $SCORE | $TOTAL | $KILLED | $SURVIVED |"
-              done
-              echo ""
-
-              # Survived mutants list (IDE reporter lines starting with file:line:)
-              echo "<details><summary>Survived mutants (IDE reporter output)</summary>"
-              echo ""
-              echo '```'
-              for T in test_checkpoint test_tokenizer test_physics_cpu test_integration test_fuzz test_rapidcheck; do
-                LOG="qa/mull/$T.log"
-                [ -f "$LOG" ] || continue
-                SURV=$(grep -E '^[^|].*:[0-9]+:[0-9]+:.*survived' "$LOG" 2>/dev/null || true)
-                if [ -n "$SURV" ]; then
-                  echo "--- $T ---"
-                  echo "$SURV"
-                fi
-              done
-              echo '```'
-              echo ""
-              echo "</details>"
-
-              echo ""
-              echo "Full logs and Elements JSON: artifact **qa-mull** → per-binary folders."
-            fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ steps.scope.outputs.mode }}" != "none" ]; then
+            # Parse Elements JSON for reliable per-binary stats (log grep is fragile).
+            python3 - >> "$GITHUB_STEP_SUMMARY" <<'PYEOF'
+          import json, os
+
+          TARGETS = ["test_checkpoint","test_tokenizer","test_physics_cpu",
+                     "test_integration","test_fuzz","test_rapidcheck"]
+
+          rows = []
+          survived_lines = {}   # T -> list of survived mutant descriptions (from IDE log)
+          total_total = total_killed = total_survived = 0
+
+          for T in TARGETS:
+              json_path = f"qa/mull/{T}/{T}.json"
+              if not os.path.exists(json_path):
+                  rows.append(f"| {T} | — | — | — | — |")
+                  continue
+              with open(json_path) as f:
+                  data = json.load(f)
+              mutants = data.get("mutants", [])
+              total    = len(mutants)
+              killed   = sum(1 for m in mutants if m.get("status") == "Killed")
+              survived = sum(1 for m in mutants if m.get("status") == "Survived")
+              score    = f"{killed*100/total:.1f}%" if total > 0 else "n/a"
+              rows.append(f"| {T} | {score} | {total} | {killed} | {survived} |")
+              total_total   += total
+              total_killed  += killed
+              total_survived += survived
+
+              # Collect survived mutant location strings from the same JSON
+              surv = []
+              for m in mutants:
+                  if m.get("status") == "Survived":
+                      loc = m.get("location", {})
+                      fname = loc.get("file", "?")
+                      line  = loc.get("line", "?")
+                      col   = loc.get("column", "?")
+                      mut   = m.get("mutatorName", m.get("type", "?"))
+                      surv.append(f"{fname}:{line}:{col}: survived — {mut}")
+              if surv:
+                  survived_lines[T] = surv
+
+          agg_score = f"{total_killed*100/total_total:.1f}%" if total_total > 0 else "n/a"
+
+          print("")
+          print("| Binary | Score | Total | Killed | Survived |")
+          print("|--------|-------|-------|--------|----------|")
+          for r in rows:
+              print(r)
+          print(f"| **AGGREGATE** | **{agg_score}** | **{total_total}** | **{total_killed}** | **{total_survived}** |")
+          print("")
+
+          if survived_lines:
+              print("<details><summary>Survived mutants (from Elements JSON)</summary>")
+              print("")
+              print("```")
+              for T, lines in survived_lines.items():
+                  print(f"--- {T} ---")
+                  for l in lines:
+                      print(l)
+              print("```")
+              print("")
+              print("</details>")
+
+          print("")
+          print("Full logs and Elements JSON: artifact **qa-mull** → per-binary folders.")
+          PYEOF
+          fi
 
       - name: Upload Mull artifacts (Elements JSON + SQLite + full logs + summary)
         if: always()
