@@ -182,7 +182,7 @@ public:
                     best_cnt = kv.second; best_key = kv.first;   // deterministic tie-break
                 }
             }
-            if (best_cnt < 2) break;
+            if (best_cnt < 1) break;
 
             const int a = (int)(best_key >> 32);
             const int b = (int)(best_key & 0xFFFFFFFFull);
