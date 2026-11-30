@@ -286,8 +286,13 @@ static void fuzz_build_properties(uint32_t seed) {
     // and cxx_remove_void_call on merge_rank_.emplace() (L283).
     {
         tc::Silence q;
+        // Use a corpus that GUARANTEES the 'aa' pair appears frequently,
+        // so the BPE merge loop definitely produces an 'a'+'a'='aa' merge.
+        // The general corpus may contain no adjacent 'aa' bytes within any piece.
+        std::string aa_corpus = corpus;
+        for (int i = 0; i < 500; ++i) aa_corpus += " aaaaaa";
         Tokenizer t;
-        t.build(corpus, 350);
+        t.build(aa_corpus, 350);
         // If merge_rank_ is empty after build, encode_raw falls back to byte-level
         // and compression is lost.  Roundtrip still works but no token > 1 byte appears.
         // Encode a known multi-byte sequence that must produce a merged token.
