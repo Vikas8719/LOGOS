@@ -396,6 +396,26 @@ public:
 
         vocab_size = n;
         _rebuild_rank_map();
+        // Post-load sanity: every byte 0-255 must map to a vocab id >= 4.
+        // Ids 0-3 are special tokens (UNK/BOS/EOS/PAD) and must never appear
+        // in encode_raw() output.  A corrupted or truncated vocab.bin can cause
+        // some single-byte entries to be missing, making _rebuild_byte_ids() fall
+        // back to TOKEN_UNK (0) — which then leaks into encode output and
+        // violates callers' id >= 4 invariant.
+        // Fuzz crash (run #7): input SAcAAA== mutated n_tokens field (offset 7 → 0x00),
+        // load() read fewer tokens, byte_id_[c] fell back to 0 for some bytes →
+        // encode_raw() emitted id=0 → fuzz_vocab.cpp:72 FZ_ASSERT(id >= 4) fired.
+        for (int c = 0; c < 256; ++c) {
+            if (byte_id_[c] < 4) {
+                std::cerr << "❌ load: vocab corrupt — byte 0x"
+                          << std::hex << c << std::dec
+                          << " maps to special id " << byte_id_[c]
+                          << " (expected id >= 4)\n"
+                          << "   → Vocab rebuild karo (LOGOS_REBUILD_VOCAB=1).\n";
+                _reset();
+                return false;
+            }
+        }
         std::cout << "✅ Vocab loaded: " << path
                   << "  tokens=" << n << "  merges=" << m
                   << "  format=LGVBv" << ver << "\n";

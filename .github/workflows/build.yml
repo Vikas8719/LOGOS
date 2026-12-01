@@ -464,7 +464,9 @@ jobs:
       LLVM_VERSION: "14"
       # Wall-time budget (seconds per fuzzer):
       #   Phase A (parallel): fuzz_tokenizer + fuzz_vocab = FUZZ_SECONDS = 90 min
-      #                       fuzz_tokenbin = FUZZ_SECONDS/6 = 15 min
+      #                       fuzz_tokenbin = FUZZ_SECONDS/12 = 7.5 min
+      #                         (saturated coverage in seconds during the 2 h run;
+      #                          halved from /6 to free cores for the other two targets)
       #   Phase B (sequential after A): fuzz_checkpoint = FUZZ_SECONDS/2 = 45 min
       #   Total fuzzing wall time: 90 + 45 = 135 min
       #   + ~15 min build/install/corpus → ~150 min < 185 min job timeout (35 min buffer)
@@ -511,11 +513,28 @@ jobs:
           UBSAN_OPTIONS: "print_stacktrace=1"
         run: |
           # tests/fuzz/regression/<target>/ : commit every crashing input found by the 2 h run (artifact qa-fuzz -> crashes/)
+          # Binary files are stored as .b64 (base64) to avoid git LFS and binary blob issues.
+          # Decode them into a temp dir and replay with -runs=0.
           for T in fuzz_tokenizer fuzz_vocab fuzz_tokenbin fuzz_checkpoint; do
             D="tests/fuzz/regression/$T"
             if [ -d "$D" ] && [ -n "$(ls -A "$D" 2>/dev/null)" ]; then
               echo "replaying $D"
-              "./build-fuzz/$T" "$D" -runs=0
+              REPLAY_DIR=$(mktemp -d)
+              for f in "$D"/*.b64; do
+                [ -f "$f" ] || continue
+                NAME=$(basename "$f" .b64)
+                base64 -d "$f" > "$REPLAY_DIR/$NAME"
+              done
+              # Also copy any raw (non-.b64) binary inputs that were committed directly
+              for f in "$D"/*; do
+                [ -f "$f" ] || continue
+                [[ "$f" == *.b64 ]] && continue
+                cp "$f" "$REPLAY_DIR/"
+              done
+              if [ -n "$(ls -A "$REPLAY_DIR" 2>/dev/null)" ]; then
+                "./build-fuzz/$T" "$REPLAY_DIR" -runs=0
+              fi
+              rm -rf "$REPLAY_DIR"
             else
               echo "no regression inputs for $T"
             fi
@@ -537,7 +556,7 @@ jobs:
           declare -A SECS=(
             [fuzz_tokenizer]="$FUZZ_SECONDS"
             [fuzz_vocab]="$FUZZ_SECONDS"
-            [fuzz_tokenbin]="$((FUZZ_SECONDS / 6))"
+            [fuzz_tokenbin]="$((FUZZ_SECONDS / 12))"
             [fuzz_checkpoint]="$((FUZZ_SECONDS / 2))"
           )
 

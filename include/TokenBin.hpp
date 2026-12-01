@@ -40,6 +40,13 @@ inline TokenBinInfo read_token_bin_header(const std::string& path) {
     f.read(reinterpret_cast<char*>(&src), 8);
     f.read(reinterpret_cast<char*>(&n),   8);
     if (!f || std::memcmp(magic, TOKBIN_MAGIC, 4) != 0 || ver != TOKBIN_VERSION) return info;
+    // vocab_size is stored as u32 but tokens are uint16 → valid range is 1..65535.
+    // A corrupted header can produce vs=0 or vs>65535; reject both early so no
+    // caller ever sees an out-of-range value.
+    // Fuzz crash (run #7): input CgoABA== set offset 10 of the vocab_size u32 field
+    // to 0x04 → 0x000401FE = 262654 > 65535 → fuzz_tokenbin.cpp:85
+    // FZ_ASSERT(info.vocab_size <= 65535u) fired.
+    if (vs == 0 || vs > 65535u) return info;
     info.valid = true; info.vocab_size = vs; info.fingerprint = fp;
     info.src_size = src; info.n_tokens = n;
     return info;
