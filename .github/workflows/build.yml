@@ -559,7 +559,6 @@ jobs:
             [fuzz_tokenbin]="$((FUZZ_SECONDS / 12))"
             [fuzz_checkpoint]="$((FUZZ_SECONDS / 2))"
           )
-
           run_fuzzer() {
             local T="$1"
             mkdir -p "qa/fuzz/corpus/$T" "qa/fuzz/crashes/$T"

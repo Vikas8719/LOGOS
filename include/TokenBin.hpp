@@ -47,6 +47,17 @@ inline TokenBinInfo read_token_bin_header(const std::string& path) {
     // to 0x04 → 0x000401FE = 262654 > 65535 → fuzz_tokenbin.cpp:85
     // FZ_ASSERT(info.vocab_size <= 65535u) fired.
     if (vs == 0 || vs > 65535u) return info;
+    // n_tokens must be positive; a negative (or zero) value from a corrupted header
+    // must never reach callers as a "valid" header — it triggers the
+    // FZ_ASSERT(info.n_tokens >= 0) invariant in fuzz_tokenbin and can cause
+    // signed-overflow UB in the size formula  TOKBIN_HEADER_BYTES + 2 * n_tokens.
+    // Crash input (run #8): 0a 23 00 ff ff ... ff 7f  set n_tokens field to a large
+    // positive value that wraps to negative after the InsertRepeatedBytes mutation
+    // pushed the high bit into the int64 sign bit.
+    if (n <= 0) return info;
+    // Overflow guard: 2*n + header must fit in int64 (checked again in token_bin_matches
+    // and TokenBinLoader, but reject early here so no caller ever sees an unsafe value).
+    if (n > (INT64_MAX - TOKBIN_HEADER_BYTES) / 2) return info;
     info.valid = true; info.vocab_size = vs; info.fingerprint = fp;
     info.src_size = src; info.n_tokens = n;
     return info;
@@ -56,7 +67,8 @@ inline TokenBinInfo read_token_bin_header(const std::string& path) {
 inline bool token_bin_matches(const std::string& path, const Tokenizer& tok, int64_t src_size) {
     TokenBinInfo info = read_token_bin_header(path);
     if (!info.valid || info.n_tokens <= 0) return false;
-    // corrupt header: 2*n_tokens + header int64 me overflow (UB) na kare
+    // read_token_bin_header already rejects n_tokens <= 0 and the overflow case,
+    // but guard again here for defence-in-depth: 2*n_tokens + header must not overflow.
     if (info.n_tokens > (INT64_MAX - TOKBIN_HEADER_BYTES) / 2) return false;
     if (info.vocab_size != (uint32_t)tok.vocab_size) return false;
     if (info.fingerprint != tok.fingerprint()) return false;
