@@ -222,6 +222,7 @@ if(CMAKE_CUDA_COMPILER)
     add_library(logos_core STATIC
         cuda/CublasGemm.cu
         cuda/ModelGPU.cu
+        cuda/BackwardGPU.cu
         src/Checkpoint.cpp
     )
     target_include_directories(logos_core PUBLIC include cuda)
@@ -261,6 +262,9 @@ if(CMAKE_CUDA_COMPILER)
     logos_add_gpu_test(test_large_data_scale tests/test_large_data_scale.cu)# T4
     logos_add_gpu_test(test_cuda_kernels    tests/test_cuda_kernels.cu)     # T5
     logos_add_gpu_test(test_cublas_gemm     tests/test_cublas_gemm.cu)      # T10
+    logos_add_gpu_test(test_gradcheck       tests/test_gradcheck.cu)        # T6
+    logos_add_gpu_test(test_model_reference tests/test_model_reference.cu)  # T8
+    logos_add_gpu_test(test_full_scale      tests/test_full_scale.cu)       # T9 (full 219M config, overfit gate, 2-GPU reduce)
 
     # ── GPU CTest registration ────────────────────────────────
     set(LOGOS_GPU_TESTS
@@ -270,6 +274,9 @@ if(CMAKE_CUDA_COMPILER)
         "T4_Large_Data_Scale:test_large_data_scale:900"
         "T5_CUDA_Kernels:test_cuda_kernels:300"
         "T10_CuBLAS_GEMM:test_cublas_gemm:300"
+        "T6_GradCheck:test_gradcheck:1500"
+        "T8_ModelReference:test_model_reference:300"
+        "T9_FullScale:test_full_scale:2400"
     )
 
     set(_SANITIZER_OK OFF)
@@ -326,5 +333,8 @@ message(STATUS "  test_memory_stress     — T3: 1M+ data, VRAM leak, bounds")
 message(STATUS "  test_large_data_scale  — T4: 1TB scale, production CI/CD")
 message(STATUS "  test_cuda_kernels      — T5: kernel correctness + cross-file")
 message(STATUS "  test_cublas_gemm       — T10: cuBLAS wrapper vs CPU")
+message(STATUS "  test_gradcheck         — T6: finite-difference gradient check")
+message(STATUS "  test_model_reference   — T8: GPU forward vs CPU reference")
+message(STATUS "  test_full_scale        — T9: full d=1024 L=16 model, overfit gate, 2-GPU grad reduce")
 endif()
 message(STATUS "")

@@ -268,12 +268,30 @@ static void test_lds4_vocab_at_1tb() {
     std::cout << "    10MB+  → vocab=" << v_10mb << "\n";
     std::cout << "    Small  → vocab=" << v_small << "\n";
 
+    constexpr int64_t MB = 1024LL * 1024LL;
     TEST("decide_vocab_size: 1TB → 8192",     v_1tb  == 8192);
     TEST("decide_vocab_size: 200GB → 8192",   v_200gb == 8192);
     TEST("decide_vocab_size: 200MB → 8192",   v_200mb == 8192);
     TEST("decide_vocab_size: 50MB → 8192",    v_50mb == 8192);
-    TEST("decide_vocab_size: 10MB → 8192",    v_10mb == 8192);
-    TEST("decide_vocab_size: small → 8192",   v_small == 8192);
+    // Size-aware policy: small corpora get a SMALL vocab (embedding + lm_head otherwise dominate params).
+    TEST("decide_vocab_size: 10MB → 4096 (small corpus, small vocab)",  v_10mb == 4096);
+    TEST("decide_vocab_size: 1MB → 4096",                                v_small == 4096);
+    TEST("decide_vocab_size: boundary 20MB-1 → 4096, 20MB → 8192",
+         decide_vocab_size(20 * MB - 1) == 4096 && decide_vocab_size(20 * MB) == 8192);
+    bool vocab_monotonic = true;
+    {
+        int prev = 0;
+        const int64_t probes[] = {1LL * MB, 5LL * MB, 19LL * MB, 20LL * MB, 100LL * MB,
+                                  10LL * 1024 * MB, 1024LL * 1024 * MB};
+        for (int64_t b : probes) {
+            int v = decide_vocab_size(b);
+            if (v < prev || v < 256 || v > 65535) vocab_monotonic = false;   // must fit uint16 token ids (TokenBin)
+            prev = v;
+        }
+    }
+    TEST("decide_vocab_size: monotonic non-decreasing, in [256, 65535]", vocab_monotonic);
+    TEST("decide_vocab_size: always fits uint16 token-bin (<= 65535)",
+         v_1tb <= 65535 && v_small <= 65535);
 }
 
 static void test_lds5_model_config_at_1tb() {
@@ -303,10 +321,42 @@ static void test_lds5_model_config_at_1tb() {
     TEST("10M config: d_model % num_heads == 0",  cfg_10m.d_model  % cfg_10m.num_heads  == 0);
     TEST("tiny config: d_model % num_heads == 0", cfg_tiny.d_model % cfg_tiny.num_heads == 0);
 
-    TEST("All configs: d_model == 1024 (fixed 219M)",  cfg_1tb.d_model  == 1024 && cfg_tiny.d_model  == 1024);
-    TEST("All configs: num_layers == 16 (fixed 219M)", cfg_1tb.num_layers == 16 && cfg_tiny.num_layers == 16);
-    TEST("All configs: max_seq_len > 0",
-         cfg_1tb.max_seq_len > 0 && cfg_tiny.max_seq_len > 0);
+    constexpr int64_t MB = 1024LL * 1024LL;
+    constexpr int64_t GB = 1024LL * MB;
+    const int V_small = decide_vocab_size(10 * MB), V_big = decide_vocab_size(TB);
+    const long long p_tiny = scaled_config_params(cfg_tiny, V_small);
+    const long long p_full = scaled_config_params(cfg_1tb,  V_big);
+    std::cout << "    params: tiny(1MB)=" << p_tiny / 1000000.0 << "M  1TB=" << p_full / 1000000.0 << "M\n";
+
+    // Size-aware tiers: full 219M only at >= 4GB of text; tiny data must NOT get a 219M model (guaranteed overfit).
+    TEST("1TB config == full model (d=1024 L=16 H=16 seq=8192)",
+         cfg_1tb.d_model == 1024 && cfg_1tb.num_layers == 16 && cfg_1tb.num_heads == 16 && cfg_1tb.max_seq_len == 8192);
+    TEST("full-config param count in [200M, 260M]", p_full > 200000000LL && p_full < 260000000LL);
+    TEST("tiny data (1MB) does NOT get the 219M model", cfg_tiny.d_model < 1024 && cfg_tiny.num_layers < 16);
+    TEST("tiny data model < 5M params (a 219M model on 1MB = overfit)", p_tiny < 5000000LL);
+    TEST("10MB data → d=128 tier (same tier as tiny)", cfg_10m.d_model == 128);
+    TEST("50MB data → d=256 tier",  cfg_50m.d_model == 256);
+    TEST("200MB data → d=512 tier", cfg_200m.d_model == 512);
+    TEST("tier boundaries: 20MB-1 → d=128, 20MB → d=256",
+         decide_model_config(20 * MB - 1).d_model == 128 && decide_model_config(20 * MB).d_model == 256);
+    TEST("tier boundary: 4GB-1 → d=768, 4GB → d=1024",
+         decide_model_config(4 * GB - 1).d_model == 768 && decide_model_config(4 * GB).d_model == 1024);
+
+    bool tiers_ok = true;                 // every tier: monotonic in data size, head_dim in [32,64] (flash kernel limit 64)
+    {
+        ScaledConfig prev = decide_model_config(1);
+        const int64_t probes[] = {1LL * MB, 19LL * MB, 20LL * MB, 99LL * MB, 100LL * MB, 499LL * MB, 500LL * MB,
+                                  4 * GB - 1, 4 * GB, TB};
+        for (int64_t b : probes) {
+            ScaledConfig c = decide_model_config(b);
+            const int dh = c.d_model / c.num_heads;
+            if (c.d_model % c.num_heads != 0 || dh < 32 || dh > 64) tiers_ok = false;
+            if (c.d_model < prev.d_model || c.num_layers < prev.num_layers || c.max_seq_len < prev.max_seq_len) tiers_ok = false;
+            if (c.max_seq_len < 512 || c.max_seq_len > 8192) tiers_ok = false;     // LOGOS_SEQ_LEN valid range / pos-emb size
+            prev = c;
+        }
+    }
+    TEST("all tiers: head_dim in [32,64], seq in [512,8192], monotonic in data size", tiers_ok);
 }
 
 static void test_lds8_checkpoint_large_step() {

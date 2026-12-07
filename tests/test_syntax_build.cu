@@ -87,9 +87,13 @@ static void test_s3_cuda_check() {
     TEST("CUDA_CHECK(cudaSuccess) no throw", no_throw);
 
     bool threw = false;
+    // NEGATIVE TEST: CUDA_CHECK prints one "CUDA Error at test_syntax_build.cu:NN — invalid argument" line to stderr
+    // by design (it is the macro's own diagnostic). That line is EXPECTED, not a failure.
+    std::cout << "    [expected] next line on stderr is the deliberate CUDA_CHECK(cudaErrorInvalidValue) diagnostic\n";
     try {
         CUDA_CHECK(cudaErrorInvalidValue);
     } catch (...) { threw = true; }
+    std::cout << "    [expected] end of deliberate CUDA_CHECK diagnostic\n";
     cudaGetLastError();  // clear error — Sanitizer sees clean state after this
     TEST("CUDA_CHECK(cudaErrorInvalidValue) throws", threw);
 }

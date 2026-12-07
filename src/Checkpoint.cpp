@@ -279,6 +279,23 @@ bool save_checkpoint(const LOGOSModel& model,
     return true;
 }
 
+bool read_checkpoint_config(const std::string& path, ModelConfig& out_cfg) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        std::cerr << "❌ Cannot open checkpoint: " << path << "\n";
+        return false;
+    }
+    ModelConfig file_cfg;
+    f.read(reinterpret_cast<char*>(&file_cfg), sizeof(ModelConfig));
+    if (!f || f.gcount() != sizeof(ModelConfig)) {
+        std::cerr << "❌ Checkpoint truncated (can't read cfg): " << path << "\n";
+        return false;
+    }
+    if (!validate_checkpoint_cfg(file_cfg, path)) return false;
+    out_cfg = file_cfg;
+    return true;
+}
+
 bool load_checkpoint(LOGOSModel& model, const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {

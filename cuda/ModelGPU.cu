@@ -226,10 +226,12 @@ __global__ void expmap0_bwd_kernel(
         float th   = tanhf(sr * 0.5f);
         float sech = 1.0f - th * th;
         alpha = th / (sqrt_c * r);
-        beta  = (sech * sqrt_c * 0.5f - alpha) / r2;
+        // d(alpha)/dr / r  with alpha = tanh(sqrt_c r/2)/(sqrt_c r)  =>  (sech^2/2 - alpha)/r^2.
+        // (Old code had an extra sqrt_c on the sech term: identical for c=1, wrong for any other curvature.)
+        beta  = (sech * 0.5f - alpha) / r2;
     } else {
         alpha = 0.5f;
-        beta  = -1.0f / 24.0f;
+        beta  = -curvature / 12.0f;   // series: alpha = 1/2 - c r^2/24  =>  alpha'/r = -c/12 (was -1/24)
     }
 
     float tdot=0.f;

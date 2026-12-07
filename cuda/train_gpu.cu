@@ -674,8 +674,8 @@ static void run_backward(
 void train_gpu(const std::string& dataset_path) {
     printf("\n╔══════════════════════════════════════════╗\n");
     printf("║  LOGOS GPU Training v30                  ║\n");
-    printf("║  ✦ 219M params | 8192 context           ║\n");
-    printf("║  ✦ d=1024 L=16 H=16 DH=64              ║\n");
+    printf("║  ✦ config: dataset size se auto-scaled   ║\n");
+    printf("║  ✦ (actual d/L/H/params neeche print)   ║\n");
     printf("║  ✦ [v23-AMP] FP16 fwd + FP32 master    ║\n");
     printf("║  ✦ [v24] Manual loss scaling WIRED      ║\n");
     printf("║  ✦ [v25] d_A16/d_acc RAII leak fix     ║\n");
@@ -856,7 +856,9 @@ void train_gpu(const std::string& dataset_path) {
         if (h_override > 0) cfg.num_heads  = h_override;
         if (l_override > 0) cfg.num_layers = l_override;
         
-        if (is_t4 && d_override == 0) {
+        // T4 (16 GB): sirf CAP karo. decide_model_config() ab data-size ke hisaab se chhota model deta hai;
+        // pehle ye block har dataset pe d=256 force karta tha (chhote dataset pe bhi bada, bade pe chhota).
+        if (is_t4 && d_override == 0 && cfg.d_model > 256) {
             cfg.d_model   = 256;
             cfg.num_heads = 8;
             cfg.num_layers = 6;
@@ -1054,7 +1056,9 @@ void train_gpu(const std::string& dataset_path) {
     printf("  ✦ Navier-Stokes       → eta=%.2f nu=%.2f\n", gpu_model.phys.ns_eta, gpu_model.phys.ns_nu);
     printf("  ✦ Reynolds norm       → re_crit=%.1f k=%.1f\n", gpu_model.phys.re_crit, gpu_model.phys.re_k);
     printf("  ✦ Feynman dropout     → p=%.2f hbar=%.1f\n", gpu_model.phys.drop_p, gpu_model.phys.drop_hbar);
-    printf("  ✦ Model scale         → d=1024 L=16 H=16 seq=8192 (~219M params)\n\n");
+    printf("  ✦ Model scale         → d=%d L=%d H=%d seq=%d vocab=%d (%.1fM params, excl. pos-emb)\n\n",
+           cfg.d_model, cfg.num_layers, cfg.num_heads, cfg.max_seq_len, cfg.vocab_size,
+           (double)cpu_model.count_parameters() / 1e6);
 
     printf("[4/5] StreamingDataLoader + Optimizer...\n"); fflush(stdout);
     int SEQ=cfg.max_seq_len;
@@ -1157,7 +1161,8 @@ void train_gpu(const std::string& dataset_path) {
                         /*T_end=*/1e-3f,
                         /*aH_start=*/0.70f,
                         /*aH_end=*/0.95f,
-                        total_steps - start_step);
+                        total_steps);   // GLOBAL horizon: cosine T/alpha schedule must continue across a resume
+    optimizer.step = start_step;   // [RESUME-FIX] was 0 => T, alpha_H and LR warmup restarted at every resume
     optimizer.noise_gain  = noise_gain;   // [v40-BUG4] dead code fix — ab use hota hai
     optimizer.warmup_steps = warmup_steps; // [v40-BUG4] warmup bhi wired
     auto gpu_params=gpu_model.all_parameters();
@@ -1232,7 +1237,7 @@ void train_gpu(const std::string& dataset_path) {
     printf("  [v23-AMP] FP16 shadow weights: %zu tensors allocated\n",
            fp16_weights.size());
     printf("  [v23-AMP] FP16 VRAM overhead: ~%.0f MB\n",
-           (float)(219e6 * sizeof(__half)) / 1024 / 1024);
+           (float)((double)cpu_model.count_parameters() * sizeof(__half)) / 1024 / 1024);
 
     
     std::vector<float*> grad_ptrs;
@@ -1874,7 +1879,11 @@ void train_gpu(const std::string& dataset_path) {
 
     printf("\n╔══════════════════════════════════════════╗\n");
     printf("║  Training Complete! (v30)                ║\n");
-    printf("║  219M params | 8192 ctx | d=1024 L=16   ║\n");
+    printf("╚══════════════════════════════════════════╝\n");
+    printf("  Model: d=%d L=%d H=%d | ctx=%d | vocab=%d | %.1fM params (excl. pos-emb)\n",
+           cfg.d_model, cfg.num_layers, cfg.num_heads, cfg.max_seq_len, cfg.vocab_size,
+           (double)cpu_model.count_parameters() / 1e6);
+    printf("╔══════════════════════════════════════════╗\n");
     printf("║  Steps: %-8lld | Best F: %.4f          ║\n",(long long)step,best_loss);
     printf("║  Train_CE: %.4f | Val_CE: %.4f          ║\n", prev_train_ce, prev_val_ce);
     printf("║  [AMP] final_scale=%.0f overflows=%d      ║\n",
@@ -1964,7 +1973,7 @@ std::vector<FeynmanBeam> generate_feynman(
     return beams;
 }
 
-void generate_gpu(const std::string& ckpt_path, const std::string& prompt_text,
+bool generate_gpu(const std::string& ckpt_path, const std::string& prompt_text,
                   int max_new=64, int beam_width=4, float hbar=1.0f, int top_k=50)
 {
     
@@ -1980,7 +1989,7 @@ void generate_gpu(const std::string& ckpt_path, const std::string& prompt_text,
             fprintf(stderr,"❌ load: cannot open %s\n", vocab_path.c_str());
             fprintf(stderr,"❌ vocab.bin not found\n");
             fprintf(stderr,"   Set LOGOS_VOCAB=/path/to/vocab.bin\n");
-            return;
+            return false;
         }
     }
     printf("  ✅ Vocab loaded: %d tokens\n", tok.vocab_size);
@@ -1992,11 +2001,28 @@ void generate_gpu(const std::string& ckpt_path, const std::string& prompt_text,
     cfg.max_seq_len = (int)logos_env_f("LOGOS_SEQ_LEN",  8192.f);  
     printf("  Config: d=%d L=%d H=%d seq=%d vocab=%d\n",
            cfg.d_model, cfg.num_layers, cfg.num_heads, cfg.max_seq_len, cfg.vocab_size);
+    // Checkpoint = source of truth for the architecture. The env-var guess above is only a fallback for
+    // ckpt="none"; with a real checkpoint a wrong guess used to abort with "cfg mismatch".
+    if (ckpt_path!="none" && !ckpt_path.empty()) {
+        ModelConfig file_cfg;
+        if (!read_checkpoint_config(ckpt_path, file_cfg)) return false;
+        if (file_cfg.vocab_size != tok.vocab_size) {
+            fprintf(stderr,"❌ vocab mismatch: checkpoint vocab=%d but vocab file has %d tokens — wrong vocab.bin? (set LOGOS_VOCAB)\n",
+                    file_cfg.vocab_size, tok.vocab_size);
+            return false;
+        }
+        if (file_cfg.d_model != cfg.d_model || file_cfg.num_heads != cfg.num_heads ||
+            file_cfg.num_layers != cfg.num_layers || file_cfg.max_seq_len != cfg.max_seq_len) {
+            printf("  [CFG-FROM-CKPT] env/default config differed — using checkpoint config: d=%d L=%d H=%d seq=%d\n",
+                   file_cfg.d_model, file_cfg.num_layers, file_cfg.num_heads, file_cfg.max_seq_len);
+        }
+        cfg = file_cfg;
+    }
     LOGOSModel cpu_model(cfg);
     if (ckpt_path!="none" && !ckpt_path.empty()) {
         if (!load_checkpoint(cpu_model, ckpt_path)) {
             fprintf(stderr, "❌ checkpoint load fail (config mismatch?) — abort\n");
-            return;
+            return false;
         }
     }
     HyperConfig hyper_cfg;
@@ -2024,6 +2050,7 @@ void generate_gpu(const std::string& ckpt_path, const std::string& prompt_text,
         std::vector<int> gen(beams[i].tokens.begin()+(int)prompt_ids.size(),beams[i].tokens.end());
         printf("Beam %d: %s\n",i,tok.decode(gen).c_str());
     }
+    return !beams.empty();
 }
 
 
@@ -2081,7 +2108,7 @@ int main(int argc, char* argv[]) {
             int   beams  =(argc>5)?std::atoi(argv[5]):4;
             float hbar   =(argc>6)?std::atof(argv[6]):1.0f;
             int   top_k  =(argc>7)?std::atoi(argv[7]):50;
-            generate_gpu(ckpt,prompt,max_new,beams,hbar,top_k);
+            if (!generate_gpu(ckpt,prompt,max_new,beams,hbar,top_k)) return 1;   // failure => non-zero exit (was rc=0 after abort)
         } else {
             fprintf(stderr,"Usage:\n"
                 "  logos_gpu --train [dataset.txt]\n"

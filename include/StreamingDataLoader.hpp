@@ -26,8 +26,15 @@ inline int64_t scan_dataset_size(const std::string& path) {
     return (int64_t)f.tellg();
 }
 
+// Size-aware policy (was: constant 8192 / constant 219M config for EVERY dataset size, so a 10 MB corpus
+// trained a 219M-param model = guaranteed overfit or no-learn).
+//   * small corpus  -> small BPE vocab (embedding + lm_head otherwise dominate the parameter count)
+//   * model size grows with data; the full d=1024 L=16 config is only used from 4 GB of text upward.
+// Tiers are by raw text bytes (~0.2 tokens/byte after BPE). Override anything with LOGOS_D_MODEL / _N_HEADS /
+// _N_LAYERS / _SEQ_LEN. Every tier keeps head_dim = d/H in [32, 64] (flash-attention kernel limit is 64).
 inline int decide_vocab_size(int64_t actual_text_bytes) {
-    (void)actual_text_bytes;
+    constexpr int64_t MB = 1024LL * 1024LL;
+    if (actual_text_bytes < 20 * MB) return 4096;
     return 8192;
 }
 
@@ -36,9 +43,25 @@ struct ScaledConfig {
 };
 
 inline ScaledConfig decide_model_config(int64_t actual_text_bytes) {
-    (void)actual_text_bytes;
+    constexpr int64_t MB = 1024LL * 1024LL;
+    constexpr int64_t GB = 1024LL * MB;
+    if (actual_text_bytes <  20 * MB) return { 128,  4,  4,  512};   // ~1.8M params
+    if (actual_text_bytes < 100 * MB) return { 256,  8,  6, 1024};   // ~9M
+    if (actual_text_bytes < 500 * MB) return { 512,  8,  8, 2048};   // ~36M
+    if (actual_text_bytes <   4 * GB) return { 768, 12, 12, 4096};   // ~105M
+    return {1024, 16, 16, 8192};                                     // full config
+}
 
-    return {1024, 16, 16, 8192};
+// Parameter count of a ScaledConfig (same formula as LOGOSModel::count_parameters(); pos-embedding excluded).
+inline long long scaled_config_params(const ScaledConfig& c, int vocab) {
+    const long long d = c.d_model, h = c.num_heads, dk = d / h, d_ff = 4 * d;
+    long long total = 2LL * vocab * d;                               // embedding + lm_head
+    for (int l = 0; l < c.num_layers; ++l) {
+        total += h * 4 * d * dk + d * d;                             // heads (Q,K,V,O) + W_proj
+        total += d * d_ff + d_ff + d_ff * d + d;                     // FFN
+        total += 4 * d;                                              // 2x LayerNorm
+    }
+    return total;
 }
 
 // Common interface: StreamingDataLoader (text) aur TokenBinLoader (pre-tokenized uint16 .bin)

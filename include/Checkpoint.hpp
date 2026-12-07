@@ -19,6 +19,10 @@ bool load_checkpoint(LOGOSModel& model, const std::string& path);
 
 bool load_checkpoint_force(LOGOSModel& model, const std::string& path);
 
+// Reads ONLY the (validated) ModelConfig header of a checkpoint, so inference can build the model
+// from the file itself instead of guessing the config from env vars (which caused cfg-mismatch aborts).
+bool read_checkpoint_config(const std::string& path, ModelConfig& out_cfg);
+
 struct OptimizerState {
     std::vector<std::vector<float>> velocities;
     float   ema_action    = 0.0f;

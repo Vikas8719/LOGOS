@@ -318,9 +318,16 @@ void run_backward(
                               head_bwd.d_head_out.data,       DH,
                          0.f, head_bwd.dV_s.data,             DH);
 
-            { int qb = (seq * DH + 255) / 256;
-              ns_diffuse_bwd_kernel<<<qb, 256>>>(head_bwd.dV_s.data, head_bwd.dV.data, seq, DH,
-                                                 gpu_model.phys.ns_nu); CUDA_KERNEL_CHECK(); }
+            // Must mirror the forward: with Navier-Stokes OFF the forward uses V_s = V (identity),
+            // so the backward is identity too (previously the diffuse bwd ran unconditionally => wrong dW_V).
+            if (gpu_model.phys.navier_stokes) {
+                int qb = (seq * DH + 255) / 256;
+                ns_diffuse_bwd_kernel<<<qb, 256>>>(head_bwd.dV_s.data, head_bwd.dV.data, seq, DH,
+                                                   gpu_model.phys.ns_nu); CUDA_KERNEL_CHECK();
+            } else {
+                CUDA_CHECK(cudaMemcpy(head_bwd.dV.data, head_bwd.dV_s.data,
+                                      (size_t)seq * DH * sizeof(float), cudaMemcpyDeviceToDevice));
+            }
 
             // dP[seq x seq] = dHeadOut[seq x DH] . V_s^T   (V_s: seq x DH)
             cuda_gemm_rm(false, true, seq, seq, DH,
@@ -340,9 +347,15 @@ void run_backward(
                               hc.K.data,              DH,
                          0.f, head_bwd.dQ_adv.data,   DH);
 
-            { int qb = (seq * DH + 255) / 256;
-              ns_advect_bwd_kernel<<<qb, 256>>>(head_bwd.dQ_adv.data, head_bwd.dQ.data, seq, DH,
-                                                gpu_model.phys.ns_eta); CUDA_KERNEL_CHECK(); }
+            // Mirror of the forward: NS OFF => Q_adv = Q, so dQ = dQ_adv (this was the W_Q mismatch in T6 case 1).
+            if (gpu_model.phys.navier_stokes) {
+                int qb = (seq * DH + 255) / 256;
+                ns_advect_bwd_kernel<<<qb, 256>>>(head_bwd.dQ_adv.data, head_bwd.dQ.data, seq, DH,
+                                                  gpu_model.phys.ns_eta); CUDA_KERNEL_CHECK();
+            } else {
+                CUDA_CHECK(cudaMemcpy(head_bwd.dQ.data, head_bwd.dQ_adv.data,
+                                      (size_t)seq * DH * sizeof(float), cudaMemcpyDeviceToDevice));
+            }
 
             // dK[seq x DH] = dS^T[seq x seq] . Q_adv[seq x DH]
             cuda_gemm_rm(true, false, seq, DH, seq,
