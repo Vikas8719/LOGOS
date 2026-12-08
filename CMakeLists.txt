@@ -98,7 +98,7 @@ set(CPU_TEST_ENV ${ASAN_ENV} "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack
     "LOGOS_FUZZ_ITERS=${LOGOS_FUZZ_ITERS}" "LOGOS_FUZZ_SEED=${LOGOS_FUZZ_SEED}")
 
 function(logos_add_cpu_test target src test_name timeout labels)
-    add_executable(${target} ${src})
+    add_executable(${target} ${src} src/Checkpoint.cpp)
     target_include_directories(${target} PRIVATE include tests/cpu)
     target_link_libraries(${target} PRIVATE Threads::Threads)
     logos_set_cpu_test_options(${target})

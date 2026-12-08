@@ -865,6 +865,7 @@ jobs:
             # Note: --ide-reporter-show-killed removed — mull-runner always prints all IDE lines regardless.
             # --reporters=Elements produces per-binary JSON (elements.json) that is the reliable stats source.
             "$MULL_RUNNER" "build-mull/$T" \
+              --config=mull.yml \
               --workers="$(nproc)" \
               --timeout=120000 \
               --reporters=IDE --reporters=Elements --reporters=SQLite \

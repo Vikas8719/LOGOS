@@ -5,8 +5,8 @@ mutators:
   - cxx_all
 
 includePaths:
-  - '.*/include/.*'
-  - '.*/src/.*'
+  - '.*/include/.*\.hpp'
+  - '.*/src/.*\.cpp'
 
 excludePaths:
   - '.*/tests/.*'      # never mutate the tests themselves
