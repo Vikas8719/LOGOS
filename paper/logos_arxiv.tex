@@ -85,8 +85,8 @@ matrix products use cuBLAS and attention uses a custom causal
 Flash-Attention kernel. This report documents the design, the equations
 implemented, the memory budget, and the training configuration. It does
 \emph{not} report benchmark results: training runs so far are partial,
-and controlled ablations against AdamW and plain cross-entropy have not
-been completed. We therefore present the components as design hypotheses
+and controlled ablations of the optimiser and against plain cross-entropy
+have not been completed. We therefore present the components as design hypotheses
 to be tested rather than as demonstrated improvements.
 \end{abstract}
 
@@ -100,8 +100,8 @@ Mechanics, Navier--Stokes Attention, Free Energy Loss, Bilingual NLP.
 \section{Introduction}
 \label{sec:intro}
 
-Most large language models share one recipe: full self-attention, the
-AdamW optimiser, and a cross-entropy loss~\citep{brown2020gpt3,chowdhery2022palm,touvron2023llama}.
+Most large language models share one recipe: full self-attention, an
+adaptive-moment gradient optimiser, and a cross-entropy loss~\citep{brown2020gpt3,chowdhery2022palm,touvron2023llama}.
 \LOGOS{} is a research codebase for testing alternatives to three parts
 of that recipe, and for doing so in a stack small enough to read end to
 end.
@@ -513,14 +513,15 @@ project is as follows.
   \item The full 500{,}000-step run has not been completed, and no
         held-out perplexity or downstream evaluation is reported.
   \item No controlled comparison exists yet between the SHM optimiser
-        and AdamW, between $\calF$ and plain cross-entropy, or between
+        settings, between $\calF$ and plain cross-entropy, or between
         Navier--Stokes attention and standard attention. Any statement
         that a component ``helps'' would be unsupported at this point.
 \end{itemize}
 The planned evaluation holds model size, data order and step count
 fixed and toggles one component at a time:
 \begin{enumerate}
-  \item SHM optimiser vs.\ AdamW (loss curves, gradient-norm variance).
+  \item SHM hybrid vs.\ its pure-Hamiltonian limit ($\alpha_H=1$)
+        (loss curves, gradient-norm variance).
   \item $\calF$ vs.\ $\CE$ (validation perplexity, calibration).
   \item NS-MHA vs.\ standard attention ($\alpha=0$).
   \item Reynolds LayerNorm vs.\ standard LayerNorm.

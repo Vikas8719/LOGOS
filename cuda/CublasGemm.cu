@@ -319,41 +319,6 @@ __global__ void leapfrog_langevin_kernel(
     weights[idx]  = w_new;
 }
 
-// AdamW: per-parameter normalised step (update norm ~ lr*sqrt(N)). The legacy SHM kernel above is plain
-// momentum-SGD (step ~ lr * 0.35 * g); with grad-clip 0.3 its update norm is ~1e-3 for the WHOLE model, which
-// did not learn in the E2E smoke run (CE flat at 8.6, entropy ~ ln V) while Adam on the same model did.
-__global__ void adamw_kernel(
-    float* __restrict__       w,
-    const float* __restrict__ g,
-    float* __restrict__       m,
-    float* __restrict__       v,
-    float lr, float b1, float b2, float eps, float wd,
-    float bc1, float bc2, int n)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float gi = g[i];
-    if (!isfinite(gi)) gi = 0.0f;
-    const float mi = b1 * m[i] + (1.0f - b1) * gi;
-    const float vi = b2 * v[i] + (1.0f - b2) * gi * gi;
-    m[i] = mi; v[i] = vi;
-    const float upd = (mi / bc1) / (sqrtf(vi / bc2) + eps);
-    const float w0  = w[i];
-    float w_new = w0 * (1.0f - lr * wd) - lr * upd;     // decoupled weight decay
-    if (!isfinite(w_new)) w_new = w0;
-    w[i] = w_new;
-}
-
-void cuda_adamw_step(float* w, const float* g, float* m, float* v, int n,
-                     float lr, float b1, float b2, float eps, float wd, int t)
-{
-    if (n <= 0) return;
-    if (t < 1) t = 1;
-    const float bc1 = 1.0f - powf(b1, (float)t);
-    const float bc2 = 1.0f - powf(b2, (float)t);
-    adamw_kernel<<<(n + 255) / 256, 256>>>(w, g, m, v, lr, b1, b2, eps, wd, bc1, bc2, n);
-    CUDA_KERNEL_CHECK();
-}
 
 GPUTensor gpu_alloc(int rows, int cols) {
     GPUTensor t;

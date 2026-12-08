@@ -2,7 +2,7 @@
 
 **Language:** C++20 / CUDA &nbsp;|&nbsp; **Parameters:** ~219 M &nbsp;|&nbsp; **Context:** 8 192 tokens &nbsp;|&nbsp; **Version:** v30
 
-> A research language model that replaces the standard Adam optimizer with a **Symplectic Hamiltonian–Langevin (SHM)** hybrid, adds a **Feynman path-integral adaptive LR**, and trains under a **Free Energy loss** F = CE − T·S. Built and tested entirely in C++20/CUDA with zero Python in the hot path.
+> **Symplectic Hamiltonian–Langevin (SHM)** hybrid, adds a **Feynman path-integral adaptive LR**, and trains under a **Free Energy loss** F = CE − T·S. Built and tested entirely in C++20/CUDA with zero Python in the hot path.
 
 ---
 
@@ -275,6 +275,6 @@ mull-runner ./build_cpu/logos_cpu_tests
 
 ## Research Goals
 
-1. **Physics Stability** — Compare SHM (Hamiltonian + Langevin) vs Adam on training loss curves.
+1. **Physics Stability** — Compare the SHM hybrid (Hamiltonian + Langevin) with its pure-Hamiltonian limit (α_H = 1).
 2. **Free Energy Training** — Does F = CE − T·S generalise better than pure CE loss?
 3. **Hindi + English Bilingual** — 219 M parameters trained on 1.5 GB Wikipedia Hi+En.
