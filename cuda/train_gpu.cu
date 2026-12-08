@@ -28,6 +28,10 @@
 #include <thread>       // [v38-PARALLEL] std::thread
 #include <atomic>       // [v38-PARALLEL] atomic flags
 #include <mutex>        // [v38-PARALLEL] grad reduce lock
+#include <chrono>       // [TIME-LIMIT] LOGOS_MAX_HOURS
+#include <filesystem>   // [CKPT-PRUNE]
+#include <string>
+#include <system_error>
 
 
 
@@ -69,6 +73,29 @@ static float logos_env_f_clamped(const char* name, float def, float lo, float hi
         return clamped;
     }
     return v;
+}
+
+
+// [RESUME] "<base>_step<N>.bin" -> base, N
+static bool split_ckpt_path(const std::string& p, std::string& base, int64_t& step) {
+    if (p.size() < 4 || p.compare(p.size() - 4, 4, ".bin") != 0) return false;
+    const std::string stem = p.substr(0, p.size() - 4);
+    const size_t k = stem.rfind("_step");
+    if (k == std::string::npos) return false;
+    const std::string num = stem.substr(k + 5);
+    if (num.empty() || num.size() > 9 || num.find_first_not_of("0123456789") != std::string::npos) return false;
+    base = stem.substr(0, k);
+    step = std::stoll(num);
+    return true;
+}
+
+// [CKPT-PRUNE] .trainstate (commit marker) sabse pehle hatao
+static void remove_ckpt_set(const std::string& base, int64_t step) {
+    const char* exts[] = {".trainstate", ".optstate", ".bin"};
+    for (const char* ext : exts) {
+        std::error_code ec;
+        std::filesystem::remove(base + "_step" + std::to_string(step) + ext, ec);
+    }
 }
 
 
@@ -682,10 +709,15 @@ void train_gpu(const std::string& dataset_path) {
         const char* rebuild_env = std::getenv("LOGOS_REBUILD_VOCAB");
         bool force_rebuild = (rebuild_env && rebuild_env[0]=='1');
 
-        if (!force_rebuild && std::ifstream("vocab.bin").good()) {
-            printf("  [v33-FAST] vocab.bin found — loading (skip rebuild, ~920s saved!)\n");
+        // [VOCAB-PATH-FIX] LOGOS_VOCAB pehle, warna cwd ka vocab.bin
+        const char* venv = std::getenv("LOGOS_VOCAB");
+        const std::string vload = (venv && *venv && std::ifstream(venv).good())
+                                  ? std::string(venv) : std::string("vocab.bin");
+
+        if (!force_rebuild && std::ifstream(vload).good()) {
+            printf("  [v33-FAST] %s found — loading (skip rebuild)\n", vload.c_str());
             printf("             Force rebuild: set LOGOS_REBUILD_VOCAB=1\n");
-            if (tok.load("vocab.bin")) {
+            if (tok.load(vload)) {
                 printf("  ✅ Vocab loaded: %d tokens\n\n", tok.vocab_size);
                 skip_rebuild = true;
             } else {
@@ -844,6 +876,8 @@ void train_gpu(const std::string& dataset_path) {
 
     
     bool resumed = false;
+    std::string resume_base;
+    int64_t     resume_step = 0;
     {
         const char* ckpt_env  = std::getenv("LOGOS_CKPT");
         const char* vocab_env = std::getenv("LOGOS_VOCAB");
@@ -867,17 +901,21 @@ void train_gpu(const std::string& dataset_path) {
                 }
                 tok = resume_tok;
             } else {
-                printf("  ⚠️  vocab.bin nahi mili — naya tokenizer use hoga\n");
+                throw std::runtime_error("Resume abort: vocab load fail: " + vocab_path);
             }
 
             
+            // [RESUME-FIX] step filename se; koi bhi failure = abort (silent fresh start nahi)
+            if (!split_ckpt_path(ckpt_path, resume_base, resume_step))
+                throw std::runtime_error("Resume abort: checkpoint name <base>_step<N>.bin hona chahiye: " + ckpt_path);
+            const int64_t env_step = (int64_t)logos_env_f("LOGOS_START_STEP", -1.f);
+            if (env_step >= 0 && env_step != resume_step)
+                throw std::runtime_error("Resume abort: LOGOS_START_STEP filename ke step se match nahi karta");
             cpu_model = LOGOSModel(cfg);
-            if (load_checkpoint(cpu_model, ckpt_path)) {
-                resumed = true;
-                printf("  ✅ Weights loaded — TRUE RESUME ✓\n");
-            } else {
-                printf("  ❌ Checkpoint load FAIL (config mismatch?) — fresh weights\n");
-            }
+            if (!load_checkpoint(cpu_model, ckpt_path))
+                throw std::runtime_error("Resume abort: checkpoint load fail: " + ckpt_path);
+            resumed = true;
+            printf("  ✅ Weights loaded — TRUE RESUME ✓\n");
         } else {
             printf("  ℹ️  LOGOS_CKPT not set → fresh run\n");
             printf("      Resume ke liye set karo: LOGOS_CKPT=/path/logos_gpu_ckpt_stepXXXXX.bin\n");
@@ -893,27 +931,24 @@ void train_gpu(const std::string& dataset_path) {
     bool ts_found = false;
 
     
+    const bool allow_partial = logos_env_f("LOGOS_ALLOW_PARTIAL_RESUME", 0.f) > 0.5f;
     if (resumed) {
-        const char* ckpt_env_ts = std::getenv("LOGOS_CKPT");
-        const int   step_n_ts   = (int)logos_env_f("LOGOS_START_STEP", 0.f);
-        if (ckpt_env_ts && *ckpt_env_ts && step_n_ts > 0) {
-            
-            std::string base_ts(ckpt_env_ts);
-            std::string step_suf = "_step" + std::to_string(step_n_ts) + ".bin";
-            if (base_ts.size() >= step_suf.size() &&
-                base_ts.substr(base_ts.size() - step_suf.size()) == step_suf) {
-                base_ts = base_ts.substr(0, base_ts.size() - step_suf.size());
-            } else {
-                if (base_ts.size() > 4 &&
-                    base_ts.substr(base_ts.size() - 4) == ".bin")
-                    base_ts = base_ts.substr(0, base_ts.size() - 4);
-            }
-            ts_found = ts_loaded.load(base_ts, step_n_ts);
-            if (ts_found)
-                printf("  [v29] TrainingState loaded from: %s_step%d.trainstate\n",
-                       base_ts.c_str(), step_n_ts);
-            else
-                printf("  [v29] No .trainstate found — metrics will reset (weights OK)\n");
+        ts_found = ts_loaded.load(resume_base, (int)resume_step);
+        if (!ts_found && !allow_partial)
+            throw std::runtime_error("Resume abort: .trainstate missing/corrupt (override: LOGOS_ALLOW_PARTIAL_RESUME=1)");
+    }
+    // [IDENTITY-CHECK] v3 state: vocab / dataset / seq_len / grad_accum same hone chahiye
+    const bool ts_v3 = ts_found && ts_loaded.vocab_fingerprint != 0;
+    if (ts_v3) {
+        std::string bad;
+        if (ts_loaded.vocab_fingerprint != tok.fingerprint() || ts_loaded.vocab_size != cfg.vocab_size) bad += " vocab";
+        if (ts_loaded.dataset_size != actual_size)  bad += " dataset_size";
+        if (ts_loaded.seq_len != cfg.max_seq_len)   bad += " seq_len";
+        if (ts_loaded.grad_accum != grad_accum)     bad += " grad_accum";
+        if (!bad.empty()) {
+            if (logos_env_f("LOGOS_ALLOW_MISMATCH", 0.f) <= 0.5f)
+                throw std::runtime_error("Resume abort: mismatch:" + bad + " (override: LOGOS_ALLOW_MISMATCH=1)");
+            printf("  ⚠️  Resume mismatch ignored:%s\n", bad.c_str());
         }
     }
 
@@ -1040,19 +1075,26 @@ void train_gpu(const std::string& dataset_path) {
     int64_t batches_per_epoch=loader.total_batches_per_epoch();
     const int64_t steps_cap=(int64_t)logos_env_f("LOGOS_STEPS", 500000.f);  // production default; testing ke liye set karo LOGOS_STEPS=20
     
-    const int64_t start_step = resumed
-        ? (int64_t)logos_env_f("LOGOS_START_STEP", 0.f)
-        : 0LL;
-    int64_t total_steps=std::min(steps_cap, start_step + EPOCHS*(batches_per_epoch/grad_accum));
-    if (total_steps < 1) total_steps = 1;
+    const int64_t start_step = resumed ? resume_step : 0LL;
+    // [HORIZON-FIX] horizon start_step se independent, har resume par same
+    const int64_t total_steps = std::max<int64_t>(1,
+        std::min<int64_t>(steps_cap, EPOCHS*(batches_per_epoch/grad_accum)));
+    if (ts_found && ts_loaded.total_steps > 0 && ts_loaded.total_steps != total_steps)
+        printf("  ⚠️  Horizon badla: saved=%lld ab=%lld (LOGOS_STEPS/data check karo)\n",
+               (long long)ts_loaded.total_steps, (long long)total_steps);
 
     
-    float lr_default = (grad_accum >= 4) ? 2e-3f : 1e-3f;
+    // [HPARAM-RESTORE] env set ho to env jeetega, warna saved value
+    const float lr_default     = ts_v3 ? ts_loaded.lr_init   : ((grad_accum >= 4) ? 2e-3f : 1e-3f);
+    const float clip_default   = ts_v3 ? ts_loaded.clip_norm : 0.3f;
+    const float warmup_default = ts_v3 ? (float)ts_loaded.warmup_steps : 100.f;
     float   lr_init      = logos_env_f_clamped("LOGOS_LR",         lr_default, 1e-7f, 1.0f);
-    const float clip_norm = logos_env_f_clamped("LOGOS_CLIP",      0.3f,   0.01f, 10.0f);
+    const float clip_norm = logos_env_f_clamped("LOGOS_CLIP",      clip_default, 0.01f, 10.0f);
     const float t_start   = logos_env_f_clamped("LOGOS_T_START",   0.05f,  1e-4f, 1.0f);
     
-    const int   warmup_steps = (int)logos_env_f_clamped("LOGOS_WARMUP", 100.f, 0.f, 10000.f);
+    const int   warmup_steps = (int)logos_env_f_clamped("LOGOS_WARMUP", warmup_default, 0.f, 10000.f);
+    if (ts_v3 && (lr_init != ts_loaded.lr_init || clip_norm != ts_loaded.clip_norm || warmup_steps != ts_loaded.warmup_steps))
+        printf("  ⚠️  LR/CLIP/WARMUP saved run se alag hain (env override)\n");
     const float noise_gain   = logos_env_f_clamped("LOGOS_NOISE_GAIN", 0.02f, 0.0f, 1.0f);
 
     
@@ -1064,7 +1106,8 @@ void train_gpu(const std::string& dataset_path) {
                         /*aH_start=*/0.70f,
                         /*aH_end=*/0.95f,
                         total_steps);   // GLOBAL horizon: cosine T/alpha schedule must continue across a resume
-    optimizer.step = start_step;   // [RESUME-FIX] was 0 => T, alpha_H and LR warmup restarted at every resume
+    // [RESUME-FIX] AMP overflow skips ki wajah se optimizer step alag ho sakta hai
+    optimizer.step = (ts_found && ts_loaded.optimizer_step > 0) ? ts_loaded.optimizer_step : start_step;
     optimizer.noise_gain  = noise_gain;   // [v40-BUG4] dead code fix — ab use hota hai
     optimizer.warmup_steps = warmup_steps; // [v40-BUG4] warmup bhi wired
     auto gpu_params=gpu_model.all_parameters();
@@ -1152,18 +1195,10 @@ void train_gpu(const std::string& dataset_path) {
     }
 
     
-    if (resumed && start_step > 0) {
-        std::string ckpt_env_str(std::getenv("LOGOS_CKPT") ? std::getenv("LOGOS_CKPT") : "");
-        std::string base_path = ckpt_env_str;
-        std::string step_suffix = "_step" + std::to_string((int)start_step) + ".bin";
-        if (base_path.size() >= step_suffix.size() &&
-            base_path.substr(base_path.size() - step_suffix.size()) == step_suffix) {
-            base_path = base_path.substr(0, base_path.size() - step_suffix.size());
-        } else {
-            if (base_path.size() > 4 && base_path.substr(base_path.size()-4) == ".bin")
-                base_path = base_path.substr(0, base_path.size()-4);
-        }
-        opt_state_found = load_optimizer_state(opt_state_loaded, base_path, (int)start_step);
+    if (resumed) {
+        opt_state_found = load_optimizer_state(opt_state_loaded, resume_base, (int)start_step);
+        if (!opt_state_found && !allow_partial)
+            throw std::runtime_error("Resume abort: .optstate missing/corrupt (override: LOGOS_ALLOW_PARTIAL_RESUME=1)");
         if (opt_state_found) {
             if (opt_state_loaded.velocities.size() == optimizer.d_velocity.size()) {
                 for (int i = 0; i < (int)optimizer.d_velocity.size(); ++i) {
@@ -1177,6 +1212,7 @@ void train_gpu(const std::string& dataset_path) {
                     } else {
                         printf("  ⚠️  Vel size mismatch param %d (file=%zu gpu=%d) — skipping\n",
                                i, cpu_vel.size(), gpu_sz);
+                        if (!allow_partial) throw std::runtime_error("Resume abort: velocity size mismatch");
                     }
                 }
                 
@@ -1190,6 +1226,7 @@ void train_gpu(const std::string& dataset_path) {
             } else {
                 printf("  ⚠️  Optimizer param count mismatch (file=%zu model=%zu) — cold start\n",
                        opt_state_loaded.velocities.size(), optimizer.d_velocity.size());
+                if (!allow_partial) throw std::runtime_error("Resume abort: optimizer param count mismatch");
             }
         }
     }
@@ -1258,7 +1295,7 @@ void train_gpu(const std::string& dataset_path) {
     }
 
     
-    if (ts_found && ts_loaded.loader_byte_pos > 0) {
+    if (ts_found) {   // pos=0 par bhi epoch/tokens_seen restore ho
         StreamingDataLoader::LoaderState ls;
         ls.current_shard      = ts_loaded.loader_shard;
         ls.byte_pos           = ts_loaded.loader_byte_pos;
@@ -1274,20 +1311,129 @@ void train_gpu(const std::string& dataset_path) {
         vls.byte_pos = ts_loaded.val_loader_byte_pos;
         val_loader.restore_state(vls);
     }
+    // [FULL-STATE] PathIntegral, dropout RNG, GPU1 Reynolds stats
+    if (ts_v3) {
+        gpu_path_integral.last_action        = ts_loaded.pi_last_action;
+        gpu_path_integral.cumulative_action  = ts_loaded.pi_cumulative_action;
+        gpu_path_integral.best_log_amplitude = ts_loaded.pi_best_log_amplitude;
+        gpu_path_integral.step_count         = ts_loaded.pi_step_count;
+        gpu_path_integral.best_step          = ts_loaded.pi_best_step;
+        if (ts_loaded.has_dropout_seeds) {
+            gpu_model.dropout_seed = ts_loaded.dropout_seed0;
+            if (gpu_model1) gpu_model1->dropout_seed = ts_loaded.dropout_seed1;
+        }
+        if (use_multi_gpu && gpu_model1 &&
+            ts_loaded.gpu1_run_stats.size() == gpu_model1->run_mean.size() * 2 * (size_t)cfg.d_model) {
+            cudaSetDevice(1);
+            const float* src = ts_loaded.gpu1_run_stats.data();
+            const size_t nb = (size_t)cfg.d_model * sizeof(float);
+            for (size_t i = 0; i < gpu_model1->run_mean.size(); ++i) {
+                CUDA_CHECK(cudaMemcpy(gpu_model1->run_mean[i].data, src, nb, cudaMemcpyHostToDevice));
+                src += cfg.d_model;
+                CUDA_CHECK(cudaMemcpy(gpu_model1->run_var[i].data, src, nb, cudaMemcpyHostToDevice));
+                src += cfg.d_model;
+            }
+            cudaSetDevice(0);
+        }
+    }
 
     printf("\n[v29-FULLRESUME] resumed=%s | start_step=%lld | best_F=%.4f | target=%lld\n",
            resumed?"YES":"NO", (long long)start_step, best_loss, (long long)total_steps);
     printf("  Config: d=%d L=%d H=%d seq=%d vocab=%d grad_accum=%d\n",
            cfg.d_model, cfg.num_layers, cfg.num_heads, cfg.max_seq_len, cfg.vocab_size, grad_accum);
-    // [v35] Step-0 initial checkpoint — session crash ke baad bhi resume ho sake
-    if (!resumed && start_step == 0) {
-        printf("  [v35] Step-0 initial checkpoint save kar raha hoon (crash recovery ke liye)...\n");
+    // [SAVE-ALL] periodic + final dono isi se. Order: .bin -> .optstate -> .trainstate (commit marker, LAST).
+    // Save fail = abort. Is run ke sirf last LOGOS_CKPT_KEEP periodic sets rakhe jaate hain.
+    const int ckpt_keep = std::max(1, (int)logos_env_f("LOGOS_CKPT_KEEP", 2.f));
+    std::vector<int64_t> saved_steps;
+    auto save_all = [&](const std::string& prefix) {
         CUDA_CHECK(cudaDeviceSynchronize());
         gpu_model.sync_to_cpu(cpu_model);
-        save_checkpoint(cpu_model, "logos_gpu_ckpt", 0);
-        printf("  ✅ logos_gpu_ckpt_step0.bin saved\n");
+        std::error_code ec;
+        std::filesystem::remove(prefix + "_step" + std::to_string(step) + ".trainstate", ec);
+
+        OptimizerState os;
+        os.velocities.resize(optimizer.d_velocity.size());
+        for (int i = 0; i < (int)optimizer.d_velocity.size(); ++i) {
+            const int sz = optimizer.sizes[i];
+            os.velocities[i].resize(sz);
+            CUDA_CHECK(cudaMemcpy(os.velocities[i].data(), optimizer.d_velocity[i],
+                                  sz * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        os.ema_action    = gpu_path_integral.ema_action;
+        os.log_amplitude = gpu_path_integral.log_amplitude;
+        os.step_count    = static_cast<int64_t>(gpu_path_integral.step_count);
+
+        TrainingState ts;
+        ts.step              = step;
+        ts.best_loss         = best_loss;
+        ts.prev_train_ce     = prev_train_ce;
+        ts.prev_val_ce       = prev_val_ce;
+        ts.overfit_streak    = overfit_streak;
+        ts.amp_scale         = loss_scaler.scale;
+        ts.amp_window        = loss_scaler.steps_since_last_overflow;
+        ts.amp_overflows     = loss_scaler.total_overflows;
+        ts.amp_scale_ups     = loss_scaler.total_scale_ups;
+        ts.amp_scale_downs   = loss_scaler.total_scale_downs;
+        const auto ls        = loader.get_state();
+        ts.loader_shard      = ls.current_shard;
+        ts.loader_byte_pos   = ls.byte_pos;
+        ts.loader_tokens_seen= ls.total_tokens_seen;
+        ts.loader_epoch      = ls.current_epoch;
+        ts.val_loader_byte_pos = val_loader.get_state().byte_pos;
+        ts.gnorm_ema         = gnorm_ema;
+        ts.train_ce_ema      = train_ce_ema;
+        ts.val_ce_ema        = val_ce_ema;
+        ts.total_steps       = total_steps;
+        ts.optimizer_step    = optimizer.step;
+        ts.dataset_size      = actual_size;
+        ts.vocab_fingerprint = tok.fingerprint();
+        ts.vocab_size        = cfg.vocab_size;
+        ts.seq_len           = cfg.max_seq_len;
+        ts.grad_accum        = grad_accum;
+        ts.lr_init           = lr_init;
+        ts.clip_norm         = clip_norm;
+        ts.warmup_steps      = warmup_steps;
+        ts.pi_last_action        = gpu_path_integral.last_action;
+        ts.pi_cumulative_action  = gpu_path_integral.cumulative_action;
+        ts.pi_best_log_amplitude = gpu_path_integral.best_log_amplitude;
+        ts.pi_step_count         = gpu_path_integral.step_count;
+        ts.pi_best_step          = gpu_path_integral.best_step;
+        ts.has_dropout_seeds = 1;
+        ts.dropout_seed0     = gpu_model.dropout_seed;
+        ts.dropout_seed1     = gpu_model1 ? gpu_model1->dropout_seed : 0u;
+        if (use_multi_gpu && gpu_model1) {
+            cudaSetDevice(1);
+            const size_t nb = (size_t)cfg.d_model * sizeof(float);
+            ts.gpu1_run_stats.resize(gpu_model1->run_mean.size() * 2 * (size_t)cfg.d_model);
+            float* dst = ts.gpu1_run_stats.data();
+            for (size_t i = 0; i < gpu_model1->run_mean.size(); ++i) {
+                CUDA_CHECK(cudaMemcpy(dst, gpu_model1->run_mean[i].data, nb, cudaMemcpyDeviceToHost));
+                dst += cfg.d_model;
+                CUDA_CHECK(cudaMemcpy(dst, gpu_model1->run_var[i].data, nb, cudaMemcpyDeviceToHost));
+                dst += cfg.d_model;
+            }
+            cudaSetDevice(0);
+        }
+
+        const bool ok = save_checkpoint(cpu_model, prefix, (int)step)
+                     && save_optimizer_state(os, prefix, (int)step)
+                     && ts.save(prefix, (int)step);
+        if (!ok) {
+            remove_ckpt_set(prefix, step);
+            throw std::runtime_error("Checkpoint save FAIL (disk full?) at step " + std::to_string(step));
+        }
+        if (prefix == "logos_gpu_ckpt") {
+            saved_steps.push_back(step);
+            while ((int)saved_steps.size() > ckpt_keep) {
+                remove_ckpt_set(prefix, saved_steps.front());
+                saved_steps.erase(saved_steps.begin());
+            }
+        }
         fflush(stdout);
-    }
+    };
+
+    // [v35] Step-0 initial checkpoint
+    if (!resumed) save_all("logos_gpu_ckpt");
     // [v35] Early-stop guard: agar step 0 pe hi total_steps==0 ho toh crash se bachao
     if (total_steps <= start_step) {
         printf("\n⚠️  [v35] total_steps=%lld <= start_step=%lld — kuch nahi karna!\n",
@@ -1312,11 +1458,20 @@ void train_gpu(const std::string& dataset_path) {
     printf("  [v40] ckpt_freq=%lld | log_freq=%lld | val_batches=%d\n",
            (long long)ckpt_freq, (long long)log_freq, val_batches_to_eval);
 
-    for (int epoch=0;epoch<EPOCHS;++epoch) {
+    // [TIME-LIMIT] LOGOS_MAX_HOURS ke baad saaf band (final save), 0 = off
+    const float max_hours = logos_env_f("LOGOS_MAX_HOURS", 0.f);
+    const auto  train_t0  = std::chrono::steady_clock::now();
+    const int   start_epoch = std::max(0, std::min(loader.get_state().current_epoch, EPOCHS - 1));
+
+    for (int epoch=start_epoch;epoch<EPOCHS;++epoch) {
         printf("\n-- Epoch %d/%d --\n",epoch+1,EPOCHS); fflush(stdout);
         std::vector<std::pair<std::vector<int>,std::vector<int>>> micro_batches;
 
-        while (loader.next_accum_batch(micro_batches)) {
+        // [EPOCH-FIX] partial last batch par loader wrap ho chuka hota hai: use chalao, phir epoch khatam
+        const int epoch_at_start = loader.get_state().current_epoch;
+        bool epoch_ended = false;
+        while (!epoch_ended && loader.next_accum_batch(micro_batches)) {
+            epoch_ended = (loader.get_state().current_epoch != epoch_at_start);
             if (step >= total_steps) {
                 printf("\n[v18-RESUME] Reached total_steps=%lld at step=%lld — stopping.\n",
                        (long long)total_steps, (long long)step);
@@ -1652,79 +1807,40 @@ void train_gpu(const std::string& dataset_path) {
                 fflush(stdout);
             }
 
-            if (step>0 && step%ckpt_freq==0) {
-                
-                CUDA_CHECK(cudaDeviceSynchronize());
-                gpu_model.sync_to_cpu(cpu_model);
-                save_checkpoint(cpu_model,"logos_gpu_ckpt",(int)step);
+            ++step;   // [OFF-BY-ONE-FIX] save se pehle: step = completed steps
 
-                {
-                    OptimizerState save_state;
-                    save_state.velocities.resize(optimizer.d_velocity.size());
-                    for (int i = 0; i < (int)optimizer.d_velocity.size(); ++i) {
-                        int sz = optimizer.sizes[i];
-                        save_state.velocities[i].resize(sz);
-                        CUDA_CHECK(cudaMemcpy(save_state.velocities[i].data(),
-                                              optimizer.d_velocity[i],
-                                              sz * sizeof(float),
-                                              cudaMemcpyDeviceToHost));
-                    }
-                    save_state.ema_action    = gpu_path_integral.ema_action;
-                    save_state.log_amplitude = gpu_path_integral.log_amplitude;
-                    save_state.step_count    = static_cast<int64_t>(gpu_path_integral.step_count);
-                    save_optimizer_state(save_state, "logos_gpu_ckpt", (int)step);
-                }
-                
-                {
-                    
-                    constexpr float EMA_A = 0.05f;
-                    gnorm_ema    = (gnorm_ema    < 1.f) ? grad_norm
-                                 : (1.f-EMA_A)*gnorm_ema    + EMA_A*grad_norm;
-                    train_ce_ema = (train_ce_ema > 900.f) ? prev_train_ce
-                                 : (1.f-EMA_A)*train_ce_ema + EMA_A*prev_train_ce;
-                    val_ce_ema   = (val_ce_ema   > 900.f) ? prev_val_ce
-                                 : (1.f-EMA_A)*val_ce_ema   + EMA_A*prev_val_ce;
+            const bool out_of_time = max_hours > 0.f &&
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - train_t0).count() >= max_hours * 3600.0;
 
-                    TrainingState ts;
-                    ts.step              = step;
-                    ts.best_loss         = best_loss;
-                    ts.prev_train_ce     = prev_train_ce;
-                    ts.prev_val_ce       = prev_val_ce;
-                    ts.overfit_streak    = overfit_streak;
-                    ts.amp_scale         = loss_scaler.scale;
-                    ts.amp_window        = loss_scaler.steps_since_last_overflow;
-                    ts.amp_overflows     = loss_scaler.total_overflows;
-                    ts.amp_scale_ups     = loss_scaler.total_scale_ups;
-                    ts.amp_scale_downs   = loss_scaler.total_scale_downs;
-                    
-                    auto ls              = loader.get_state();
-                    ts.loader_shard      = ls.current_shard;
-                    ts.loader_byte_pos   = ls.byte_pos;
-                    ts.loader_tokens_seen= ls.total_tokens_seen;
-                    ts.loader_epoch      = ls.current_epoch;
-                    auto vls             = val_loader.get_state();
-                    ts.val_loader_byte_pos = vls.byte_pos;
-                    ts.gnorm_ema         = gnorm_ema;
-                    ts.train_ce_ema      = train_ce_ema;
-                    ts.val_ce_ema        = val_ce_ema;
-                    ts.save("logos_gpu_ckpt", (int)step);
-                }
-                
+            if (step%ckpt_freq==0) {
+                constexpr float EMA_A = 0.05f;
+                gnorm_ema    = (gnorm_ema    < 1.f) ? grad_norm
+                             : (1.f-EMA_A)*gnorm_ema    + EMA_A*grad_norm;
+                train_ce_ema = (train_ce_ema > 900.f) ? prev_train_ce
+                             : (1.f-EMA_A)*train_ce_ema + EMA_A*prev_train_ce;
+                val_ce_ema   = (val_ce_ema   > 900.f) ? prev_val_ce
+                             : (1.f-EMA_A)*val_ce_ema   + EMA_A*prev_val_ce;
+
+                save_all("logos_gpu_ckpt");
+
                 loss_scaler.print_status(step);
                 float lr_x = gpu_path_integral.lr_scale_ema(0.5f);
-                
                 printf("Ckpt @ step %lld | best_F=%.4f | Train_CE≈%.4f | Val_CE≈%.4f | LRx=%.3f\n",
                        (long long)step, best_loss, prev_train_ce, prev_val_ce, lr_x);
                 fflush(stdout);
             }
-            ++step;
+            if (out_of_time) {
+                printf("\n[TIME-LIMIT] %.2f h poore, step=%lld par final save karke band\n",
+                       max_hours, (long long)step);
+                goto training_done;
+            }
         }
         printf("Epoch %d done | Step=%lld | Best_F=%.4f | α_H=%.2f\n",
                epoch+1,(long long)step,best_loss,optimizer.alpha_H);
     }
 
     training_done:
-    CUDA_CHECK(cudaDeviceSynchronize());
+    save_all("logos_final");   // GPU1 delete hone se PEHLE (uske stats bhi save hote hain)
     if (use_multi_gpu && gpu_model1) {
         cudaSetDevice(1);
         cudaDeviceSynchronize();
@@ -1734,50 +1850,6 @@ void train_gpu(const std::string& dataset_path) {
         printf("  [v37-MULTIGPU] GPU1 cleanup done\n");
     }
 
-    gpu_model.sync_to_cpu(cpu_model);
-    save_checkpoint(cpu_model,"logos_final",(int)step);
-
-    
-    {
-        TrainingState ts_final;
-        ts_final.step            = step;
-        ts_final.best_loss       = best_loss;
-        ts_final.prev_train_ce   = prev_train_ce;
-        ts_final.prev_val_ce     = prev_val_ce;
-        ts_final.overfit_streak  = overfit_streak;
-        ts_final.amp_scale       = loss_scaler.scale;
-        ts_final.amp_window      = loss_scaler.steps_since_last_overflow;
-        ts_final.amp_overflows   = loss_scaler.total_overflows;
-        ts_final.amp_scale_ups   = loss_scaler.total_scale_ups;
-        ts_final.amp_scale_downs = loss_scaler.total_scale_downs;
-        auto ls_f                = loader.get_state();
-        ts_final.loader_shard      = ls_f.current_shard;
-        ts_final.loader_byte_pos   = ls_f.byte_pos;
-        ts_final.loader_tokens_seen= ls_f.total_tokens_seen;
-        ts_final.loader_epoch      = ls_f.current_epoch;
-        ts_final.gnorm_ema         = gnorm_ema;
-        ts_final.train_ce_ema      = train_ce_ema;
-        ts_final.val_ce_ema        = val_ce_ema;
-        ts_final.save("logos_final", (int)step);
-    }
-
-    
-    {
-        OptimizerState final_state;
-        final_state.velocities.resize(optimizer.d_velocity.size());
-        for (int i = 0; i < (int)optimizer.d_velocity.size(); ++i) {
-            int sz = optimizer.sizes[i];
-            final_state.velocities[i].resize(sz);
-            CUDA_CHECK(cudaMemcpy(final_state.velocities[i].data(),
-                                  optimizer.d_velocity[i],
-                                  sz * sizeof(float),
-                                  cudaMemcpyDeviceToHost));
-        }
-        final_state.ema_action    = gpu_path_integral.ema_action;
-        final_state.log_amplitude = gpu_path_integral.log_amplitude;
-        final_state.step_count    = static_cast<int64_t>(gpu_path_integral.step_count);
-        save_optimizer_state(final_state, "logos_final", (int)step);
-    }
 
     printf("\n╔══════════════════════════════════════════╗\n");
     printf("║  Training Complete! (v30)                ║\n");
