@@ -177,15 +177,15 @@ inline void scale_tensor(float* data, float scale, int n,
 inline bool grads_have_inf_nan(const std::vector<float*>& grad_ptrs,
                                 const std::vector<int>& sizes)
 {
-    CudaPtr<int> d_flag(1);  
+    CudaPtr<int> d_flag(1);  // zero-init via CudaPtr ctor
 
     for (int i = 0; i < (int)grad_ptrs.size(); ++i) {
         int n = sizes[i];
         int blocks = (n + 255) / 256;
         check_inf_nan_kernel<<<blocks, 256>>>(grad_ptrs[i], d_flag.get(), n);
-       
+        // [SPEED-FIX-7] Per-tensor sync hata diya — sirf ek baar sync karo baad mein
     }
-    
+    // Ek baar sync: sabhi kernels khatam hone ke baad result read karo
     CUDA_CHECK(cudaDeviceSynchronize());
 
     return d_flag.scalar() != 0;

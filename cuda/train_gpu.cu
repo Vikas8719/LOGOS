@@ -1137,6 +1137,43 @@ void train_gpu(const std::string& dataset_path) {
     }
     GradGuard1 grad_guard1(gpu_grads1, use_multi_gpu);
 
+    // [SPEED-FIX-6] Multi-GPU backward scratch buffers — per-step alloc se bachao.
+    // Single-GPU path ke bahar pre-alloc buffers (d_dX_out etc.) hain.
+    // Multi-GPU run_on_gpu lambda mein bhi wahi buffers pre-alloc karo.
+    struct MBBackwardBufs {
+        GPUTensor dX, ffnout, ffnA, ffnH, n2, ln, attn;
+        GPUTensor logits_grad;
+        GPUTensor loc_loss_buf;
+        GPUTensor loc_grad_buf;
+        CudaPtr<int>   loc_tgt;
+        bool allocated = false;
+
+        void ensure(int SEQ_, int D_, int D4_, int V_) {
+            if (allocated) return;
+            dX           = gpu_alloc(SEQ_, D_);
+            ffnout       = gpu_alloc(SEQ_, D_);
+            ffnA         = gpu_alloc(SEQ_, D4_);
+            ffnH         = gpu_alloc(SEQ_, D4_);
+            n2           = gpu_alloc(SEQ_, D_);
+            ln           = gpu_alloc(SEQ_, D_);
+            attn         = gpu_alloc(SEQ_, D_);
+            logits_grad  = gpu_alloc(SEQ_, V_);
+            loc_loss_buf = gpu_alloc(SEQ_, 1);
+            loc_grad_buf = gpu_alloc(SEQ_, V_);
+            loc_tgt      = CudaPtr<int>(SEQ_);
+            allocated    = true;
+        }
+    };
+    // GPU0 backward scratch (loop ke bahar ek baar alloc, har step reuse)
+    MBBackwardBufs mb_bwd0, mb_bwd1;
+    mb_bwd0.ensure(SEQ, D, D4, V);
+    if (use_multi_gpu && gpu_model1) {
+        cudaSetDevice(1);
+        mb_bwd1.ensure(SEQ, D, D4, V);
+        cudaSetDevice(0);
+        printf("  Multi-GPU backward scratch bufs pre-alloc\n");
+    }
+
     // [v40-BUG3] grad reduce ke liye PINNED CPU buffer + GPU tmp
     // Pinned memory = pageable se 2-4x faster PCIe transfer (DMA direct)
     int max_param_sz = 0;
@@ -1521,34 +1558,31 @@ void train_gpu(const std::string& dataset_path) {
             {
               try {
                 cudaSetDevice(gpu_id);
-                // grad zero
                 for (auto* g : grads)
                     cudaMemset(g->data, 0, g->size*sizeof(float));
+
+                MBBackwardBufs& bufs = (gpu_id == 1) ? mb_bwd1 : mb_bwd0;
+                HeadBwdBuffers*  hbuf = (gpu_id == 1) ? &s_head_bwd_gpu1 : nullptr;
+                LayerBwdBuffers* lbuf = (gpu_id == 1) ? &s_layer_bwd_gpu1 : nullptr;
 
                 for (int mbi = gpu_id; mbi < (int)micro_batches.size(); mbi += 2) {
                     auto& [input_ids, target_ids] = micro_batches[mbi];
                     int seq = (int)input_ids.size();
 
-                    // GPU1 ke liye local buffers
-                    CudaPtr<int>   loc_tgt(SEQ);
-                    CudaPtr<float> loc_loss(SEQ);
-                    CudaPtr<float> loc_grad((int64_t)SEQ * V);
-
                     GPUTensor logits = model.forward(input_ids);
 
-                    cudaMemcpy(loc_tgt.get(), target_ids.data(),
-                               seq*sizeof(int), cudaMemcpyHostToDevice);
-                    cudaMemset(loc_loss.get(), 0, seq*sizeof(float));
-                    cudaMemset(loc_grad.get(), 0, seq*V*sizeof(float));
+                    CUDA_CHECK(cudaMemcpy(bufs.loc_tgt.get(), target_ids.data(),
+                               seq*sizeof(int), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemset(bufs.loc_loss_buf.data, 0, seq*sizeof(float)));
+                    CUDA_CHECK(cudaMemset(bufs.loc_grad_buf.data, 0, seq*V*sizeof(float)));
 
                     FreeEnergyResult fe;
-                    cuda_free_energy_loss(logits.data, loc_tgt.get(),
-                                          loc_loss.get(), loc_grad.get(),
-                                          seq, V, optimizer.temperature, fe);
+                    cuda_free_energy_loss(logits.data, bufs.loc_tgt.get(),
+                                         bufs.loc_loss_buf.data, bufs.loc_grad_buf.data,
+                                         seq, V, optimizer.temperature, fe);
 
-                    GPUTensor logits_grad = gpu_alloc(SEQ, V);
-                    cudaMemcpy(logits_grad.data, loc_grad.get(),
-                               seq*V*sizeof(float), cudaMemcpyDeviceToDevice);
+                    CUDA_CHECK(cudaMemcpy(bufs.logits_grad.data, bufs.loc_grad_buf.data,
+                               seq*V*sizeof(float), cudaMemcpyDeviceToDevice));
 
                     if (isfinite(fe.free_energy) && fe.free_energy > 1e-8f) {
                         result.F  += fe.free_energy;
@@ -1556,31 +1590,18 @@ void train_gpu(const std::string& dataset_path) {
                         result.S  += fe.entropy;
                         ++result.valid;
 
-                        GPUTensor t_dX     = gpu_alloc(SEQ, D);
-                        GPUTensor t_ffnout = gpu_alloc(SEQ, D);
-                        GPUTensor t_ffnA   = gpu_alloc(SEQ, D4);
-                        GPUTensor t_ffnH   = gpu_alloc(SEQ, D4);
-                        GPUTensor t_n2     = gpu_alloc(SEQ, D);
-                        GPUTensor t_ln     = gpu_alloc(SEQ, D);
-                        GPUTensor t_attn   = gpu_alloc(SEQ, D);
-
-                        // [v41-MULTIGPU-FIX] GPU1 thread ke liye dedicated buffers pass karo
-                        HeadBwdBuffers*  hbuf = (gpu_id == 1) ? &s_head_bwd_gpu1  : nullptr;
-                        LayerBwdBuffers* lbuf = (gpu_id == 1) ? &s_layer_bwd_gpu1 : nullptr;
-
                         run_backward(model, cfg, grads,
-                                     logits_grad, t_dX,
-                                     t_ffnout, t_ffnA, t_ffnH,
-                                     t_n2, t_ln, t_attn, seq, hbuf, lbuf);
+                                     bufs.logits_grad, bufs.dX,
+                                     bufs.ffnout, bufs.ffnA, bufs.ffnH,
+                                     bufs.n2, bufs.ln, bufs.attn, seq, hbuf, lbuf);
                         model.update_norm_stats();
                         model.free_layer_cache();
                     }
                 }
-                cudaDeviceSynchronize();  // is GPU ka kaam khatam
+                cudaDeviceSynchronize();
               } catch (...) {
-                // [v43] GPU1 thread exception — main thread pe forward karo
                 if (gpu_id == 1) thread_ex = std::current_exception();
-                else             throw;  // GPU0 = main thread, seedha rethrow
+                else             throw;
               }
             };
 
@@ -1755,7 +1776,7 @@ void train_gpu(const std::string& dataset_path) {
                 d_vgrad = d_vgrad_raii.get();
 
                 for (int vb = 0; vb < val_batches_to_eval; ++vb) {
-                    if (!val_loader.next_accum_batch(val_batches)) {
+                    if (!val_loader.next_accum_batch(val_batches) || val_batches.empty()) {
                         val_loader.reset();
                         if (!val_loader.next_accum_batch(val_batches)) break;
                     }
