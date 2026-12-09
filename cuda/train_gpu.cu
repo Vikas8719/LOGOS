@@ -1166,10 +1166,11 @@ void train_gpu(const std::string& dataset_path) {
     };
     // GPU0 backward scratch (loop ke bahar ek baar alloc, har step reuse)
     MBBackwardBufs mb_bwd0, mb_bwd1;
-    mb_bwd0.ensure(SEQ, D, D4, V);
+    // [COMPILE-FIX] D/V/D4 locals neeche declare hote hain (is point par undefined) -> cfg se lo
+    mb_bwd0.ensure(SEQ, cfg.d_model, 4 * cfg.d_model, cfg.vocab_size);
     if (use_multi_gpu && gpu_model1) {
         cudaSetDevice(1);
-        mb_bwd1.ensure(SEQ, D, D4, V);
+        mb_bwd1.ensure(SEQ, cfg.d_model, 4 * cfg.d_model, cfg.vocab_size);
         cudaSetDevice(0);
         printf("  Multi-GPU backward scratch bufs pre-alloc\n");
     }
