@@ -886,17 +886,14 @@ jobs:
           lines = ["=== MULL MUTATION SCORE SUMMARY (scope: incremental/full) ===", ""]
 
           for T in TARGETS:
-              # mull-runner names the file <report-name>.json inside --report-dir
-              json_path = f"qa/mull/{T}/{T}.json"
-              if not os.path.exists(json_path):
-                  lines.append(f"[{T}]  elements JSON missing ({json_path})")
+              # robust: any *.json under qa/mull/<T>/ (files->mutants schema), else IDE log fallback
+              sys.path.insert(0, ".github/scripts")
+              from mull_stats import load_stats
+              st = load_stats(T)
+              if st is None:
+                  lines.append(f"[{T}]  mull stats missing (no Elements JSON / IDE log result under qa/mull/)")
                   continue
-              with open(json_path) as f:
-                  data = json.load(f)
-              mutants = data.get("mutants", [])
-              total    = len(mutants)
-              killed   = sum(1 for m in mutants if m.get("status") == "Killed")
-              survived = sum(1 for m in mutants if m.get("status") == "Survived")
+              total, killed, survived, _mutants = st
               score    = f"{killed*100/total:.1f}%" if total > 0 else "n/a"
               lines.append(f"[{T}]  score={score}  total={total}  killed={killed}  survived={survived}")
               total_total   += total
@@ -945,16 +942,15 @@ jobs:
           total_total = total_killed = total_survived = 0
 
           for T in TARGETS:
-              json_path = f"qa/mull/{T}/{T}.json"
-              if not os.path.exists(json_path):
+              # robust: any *.json under qa/mull/<T>/ (files->mutants schema), else IDE log fallback
+              import sys
+              sys.path.insert(0, ".github/scripts")
+              from mull_stats import load_stats
+              st = load_stats(T)
+              if st is None:
                   rows.append(f"| {T} | — | — | — | — |")
                   continue
-              with open(json_path) as f:
-                  data = json.load(f)
-              mutants = data.get("mutants", [])
-              total    = len(mutants)
-              killed   = sum(1 for m in mutants if m.get("status") == "Killed")
-              survived = sum(1 for m in mutants if m.get("status") == "Survived")
+              total, killed, survived, mutants = st
               score    = f"{killed*100/total:.1f}%" if total > 0 else "n/a"
               rows.append(f"| {T} | {score} | {total} | {killed} | {survived} |")
               total_total   += total
